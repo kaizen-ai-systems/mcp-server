@@ -1,6 +1,7 @@
 package mcp
 
 // Build identity is available through HTTP GET /health only.
+// Source admission metadata (admissionMode, aboveCap, tableCountVisible) is available through HTTP /v1/akuma/sources only; no MCP tool returns an AkumaSource.
 func toolDefinitions() []toolDefinition {
 	return []toolDefinition{
 		{
@@ -22,7 +23,7 @@ func toolDefinitions() []toolDefinition {
 		},
 		{
 			Name:        "akuma.query_interactive",
-			Description: "Translate natural language into SQL using the interactive Akuma protocol. Two call shapes share this tool: (1) Fresh query — supply `dialect` and `prompt` (required); optional `mode`, `maxRows`, `sourceId`, `guardrails`. (2) Clarification consume — supply `clarificationToken`, `optionId`, and `idempotencyKey` (all required) on a follow-up call after the server returned a `needs_clarification` envelope. Returns a status envelope (completed | needs_clarification | rejected). needs_clarification is a normal follow-up result without isError, including a clarificationToken and a discrete option list in both text and structuredContent. Rejected and future statuses surface as MCP tool errors with the full envelope in structuredContent.",
+			Description: "Translate natural language into SQL using the interactive Akuma protocol. Two call shapes share this tool: (1) Fresh query — supply `dialect` and `prompt` (required); optional `mode`, `maxRows`, `sourceId`, `guardrails`. (2) Clarification consume — supply `clarificationToken`, `optionId`, and `idempotencyKey` (all required) on a follow-up call after the server returned a `needs_clarification` envelope. Returns a status envelope (completed | needs_clarification | rejected | abstained). needs_clarification is a normal follow-up result without isError, including a clarificationToken and a discrete option list in both text and structuredContent. abstained (only when confirmed lookup decodes were enabled when the query executed; a clarification replay can return it after the flag changes) is also a normal result without isError: the answer depended on an owner-confirmed meaning the server could not prove on the final SQL, so no answer is returned; present no answer. Its only result is an oversized clarification replay's warning-only placeholder (empty sql plus truncation warnings), which is also a normal result. When enabled at execution, completed, rejected and abstained envelopes carry value-free confirmedSemantics and driftedSemantics arrays. Rejected and future statuses surface as MCP tool errors with the full envelope in structuredContent. Confirmed-decode management (check, confirm, revoke, list) is HTTP-only and has no MCP tool.",
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -112,7 +113,7 @@ func toolDefinitions() []toolDefinition {
 		},
 		{
 			Name:        "enzan.set_routing",
-			Description: "Upsert the current Enzan smart-routing config.",
+			Description: "Upsert the current Enzan smart-routing config. Requires a Pro or Enterprise plan; for Builder (free) accounts the API returns HTTP 403 and the tool result has isError=true with the API body ({error, code: \"plan_upgrade_required\"}) in structuredContent.",
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{

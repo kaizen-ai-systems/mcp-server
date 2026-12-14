@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"math/big"
 	"net/http"
 	"net/url"
@@ -308,7 +309,8 @@ func (s *Server) callAkumaQueryInteractive(ctx context.Context, args map[string]
 	}
 
 	// Interactive keeps its own call path because it preserves typed non-2xx
-	// bodies; rejected and future HTTP 200 statuses remain MCP tool errors.
+	// bodies; completed, needs_clarification and abstained are normal results,
+	// while rejected and future HTTP 200 statuses remain MCP tool errors.
 	data, err := s.callPreservingTypedBodyWithHeaders(ctx, http.MethodPost, "/v1/akuma/queries/interactive", payload, headers, []int{
 		http.StatusBadRequest,
 		http.StatusUnauthorized,
@@ -329,10 +331,93 @@ func (s *Server) callAkumaQueryInteractive(ctx context.Context, args map[string]
 	if err := validateAkumaInteractiveResponse(data); err != nil {
 		return nil, err
 	}
-	if data["status"] != "completed" && data["status"] != "needs_clarification" {
+	if data["status"] != "completed" && data["status"] != "needs_clarification" && data["status"] != "abstained" {
 		return nil, &typedBodyError{Status: http.StatusOK, Body: data, Msg: fmt.Sprintf("interactive query %s", data["status"])}
 	}
 	return data, nil
+}
+
+// nonEmptyStrings reports whether every named member is a non-blank string.
+func nonEmptyStrings(entry map[string]interface{}, fields ...string) bool {
+	for _, field := range fields {
+		value, ok := entry[field].(string)
+		if !ok || strings.TrimSpace(value) == "" {
+			return false
+		}
+	}
+	return true
+}
+
+// positiveInteger reports whether value is a JSON integer of at least 1.
+func positiveInteger(value interface{}) bool {
+	number, ok := value.(float64)
+	return ok && number >= 1 && number == math.Trunc(number)
+}
+
+// validateAkumaConfirmedDecodeArrays requires every confirmedSemantics entry
+// to carry all nine claim fields, and every driftedSemantics entry a reason
+// plus a well-formed id, version and target whenever present.
+func validateAkumaConfirmedDecodeArrays(data map[string]interface{}) error {
+	for _, field := range []string{"confirmedSemantics", "driftedSemantics"} {
+		value, present := data[field]
+		if !present || value == nil {
+			continue
+		}
+		entries, ok := value.([]interface{})
+		if !ok {
+			return fmt.Errorf("interactive query response %s must be an array", field)
+		}
+		for _, raw := range entries {
+			entry, ok := raw.(map[string]interface{})
+			if !ok {
+				return fmt.Errorf("interactive query response %s entries must be objects", field)
+			}
+			if field == "confirmedSemantics" {
+				if !positiveInteger(entry["version"]) || !nonEmptyStrings(entry, "id", "sourceSchema", "sourceTable", "sourceColumn",
+					"proofKind", "confirmedBy", "confirmedAt", "promotionRecordDigest") {
+					return fmt.Errorf("interactive query response confirmedSemantics entry incomplete")
+				}
+				continue
+			}
+			valid := nonEmptyStrings(entry, "reason")
+			if entry["id"] != nil && !nonEmptyStrings(entry, "id") {
+				valid = false
+			}
+			if entry["version"] != nil && !positiveInteger(entry["version"]) {
+				valid = false
+			}
+			if entry["target"] != nil {
+				target, ok := entry["target"].(map[string]interface{})
+				if !ok || !nonEmptyStrings(target, "sourceSchema", "sourceTable", "sourceColumn") {
+					valid = false
+				}
+			}
+			if !valid {
+				return fmt.Errorf("interactive query response driftedSemantics entry malformed")
+			}
+		}
+	}
+	return nil
+}
+
+// isAkumaAbstainedReplayPlaceholder reports whether an abstained result is
+// exactly the backend's oversized-replay placeholder: the two exact,
+// case-sensitive keys sql (the empty string) and warnings (a non-empty array
+// of non-blank strings), and no other member.
+func isAkumaAbstainedReplayPlaceholder(result map[string]interface{}) bool {
+	if sql, ok := result["sql"].(string); len(result) != 2 || !ok || sql != "" {
+		return false
+	}
+	warnings, ok := result["warnings"].([]interface{})
+	if !ok || len(warnings) == 0 {
+		return false
+	}
+	for _, warning := range warnings {
+		if text, ok := warning.(string); !ok || strings.TrimSpace(text) == "" {
+			return false
+		}
+	}
+	return true
 }
 
 func buildAkumaQueryPayload(args map[string]interface{}) (map[string]interface{}, error) {
@@ -376,18 +461,49 @@ func validateAkumaInteractiveResponse(data map[string]interface{}) error {
 	if hasResult {
 		// `result: null` is malformed for any status that uses result; allow
 		// `result` to be absent entirely (e.g. needs_clarification carries
-		// `clarification` instead) but never present-and-null.
-		if result == nil {
-			return fmt.Errorf("interactive query response result must be an object")
-		}
-		var ok bool
-		resultMap, ok = result.(map[string]interface{})
-		if !ok {
-			return fmt.Errorf("interactive query response result must be an object")
+		// `clarification` instead) but never present-and-null, except on
+		// abstained, which withholds the answer.
+		if result == nil && status == "abstained" {
+			hasResult = false
+		} else {
+			var ok bool
+			resultMap, ok = result.(map[string]interface{})
+			if !ok {
+				return fmt.Errorf("interactive query response result must be an object")
+			}
 		}
 	}
 	if (status == "completed" || status == "rejected") && !hasResult {
 		return fmt.Errorf("interactive query response missing result")
+	}
+	// Kai v1: completed, rejected and abstained carry the confirmed-decode
+	// arrays (spec §5.5) whenever the server sends them, typed as the SDKs
+	// type them.
+	if status == "completed" || status == "rejected" || status == "abstained" {
+		if err := validateAkumaConfirmedDecodeArrays(data); err != nil {
+			return err
+		}
+	}
+	// The server attaches confirmed claims only to completed executions.
+	if confirmed, _ := data["confirmedSemantics"].([]interface{}); len(confirmed) > 0 && status == "rejected" {
+		return fmt.Errorf("interactive query rejected response must not include confirmedSemantics")
+	}
+	// abstained withholds the answer: no confirmed claim, clarification,
+	// provenance (not even null) or answer-bearing result. Its one result is
+	// the oversized-replay placeholder: exactly an empty sql plus the
+	// truncation warnings.
+	if status == "abstained" {
+		if confirmed, _ := data["confirmedSemantics"].([]interface{}); len(confirmed) > 0 {
+			return fmt.Errorf("interactive query abstained response must not include confirmedSemantics")
+		}
+		_, hasClarification := data["clarification"]
+		_, hasProvenance := data["provenance"]
+		if hasClarification || hasProvenance {
+			return fmt.Errorf("interactive query abstained response must not include clarification or provenance")
+		}
+		if hasResult && !isAkumaAbstainedReplayPlaceholder(resultMap) {
+			return fmt.Errorf("interactive query abstained response must not include an answer")
+		}
 	}
 	if status == "rejected" {
 		errorText, _ := resultMap["error"].(string)
@@ -497,7 +613,9 @@ func (s *Server) callEnzanSetRouting(ctx context.Context, args map[string]interf
 	if value, ok := args["complex_model"]; ok {
 		payload["complex_model"] = value
 	}
-	return s.client.call(ctx, "POST", "/v1/enzan/routing", payload)
+	// Preserve the 403 {error, code:"plan_upgrade_required"} body so MCP
+	// callers can branch on the plan gate, matching the SDK contract.
+	return s.callPreservingTypedBody(ctx, "POST", "/v1/enzan/routing", payload, []int{http.StatusForbidden})
 }
 
 func (s *Server) callEnzanRoutingSavings(ctx context.Context, args map[string]interface{}) (map[string]interface{}, error) {

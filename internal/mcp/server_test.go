@@ -1084,6 +1084,39 @@ func TestHandleToolCallEnzanPricingOffersUpsertPreserves409StaleBody(t *testing.
 	}
 }
 
+func TestHandleToolCallEnzanSetRoutingPreserves403PlanUpgradeBody(t *testing.T) {
+	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/enzan/routing" {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"error":"Smart model routing requires a Pro or Enterprise plan","code":"plan_upgrade_required"}`))
+	}))
+	defer hs.Close()
+
+	srv := &Server{client: &kaizenAPIClient{baseURL: hs.URL, apiKey: "k", httpClient: hs.Client()}}
+	raw, _ := json.Marshal(toolsCallParams{
+		Name:      "enzan.set_routing",
+		Arguments: map[string]interface{}{"enabled": true, "simple_model": "gpt-4o-mini"},
+	})
+	result, rpcErr := srv.handleToolCall(raw)
+	if rpcErr != nil {
+		t.Fatalf("rpc error: %+v", rpcErr)
+	}
+	resp, _ := result.(map[string]interface{})
+	if resp["isError"] != true {
+		t.Fatalf("expected isError=true on 403 plan gate, got %+v", resp)
+	}
+	structured, _ := resp["structuredContent"].(map[string]interface{})
+	if got, _ := structured["code"].(string); got != "plan_upgrade_required" {
+		t.Fatalf("expected structuredContent.code=\"plan_upgrade_required\", got %q (%+v)", got, structured)
+	}
+	if got, _ := structured["error"].(string); got != "Smart model routing requires a Pro or Enterprise plan" {
+		t.Fatalf("expected structuredContent.error to carry the API message, got %q", got)
+	}
+}
+
 func TestHandleToolCallEnzanPricingOffersUpsertRejectsNullOrNonObjectBranches(t *testing.T) {
 	// Schema-bypassing MCP callers could send {"gpu": null} or {"llm": 1};
 	// both must be rejected at the tool boundary, not forwarded to the API.
@@ -1525,5 +1558,221 @@ func TestHandleToolCallAkumaQueryInteractiveNonJSONResponse(t *testing.T) {
 				t.Fatalf("raw body leaked into result: %s", encoded)
 			}
 		})
+	}
+}
+
+func callAkumaQueryInteractiveFixture(t *testing.T, body string) map[string]interface{} {
+	t.Helper()
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(body))
+	}))
+	defer api.Close()
+	s := &Server{client: &kaizenAPIClient{baseURL: api.URL, apiKey: "test", httpClient: api.Client()}}
+	raw, err := json.Marshal(toolsCallParams{
+		Name:      "akuma.query_interactive",
+		Arguments: map[string]interface{}{"dialect": "postgres", "prompt": "count active orders", "mode": "sql-and-results"},
+	})
+	if err != nil {
+		t.Fatalf("marshal params: %v", err)
+	}
+	result, rpcErr := s.handleToolCall(raw)
+	if rpcErr != nil {
+		t.Fatalf("expected no rpc error, got %+v", rpcErr)
+	}
+	response, ok := result.(map[string]interface{})
+	if !ok {
+		t.Fatalf("expected result map, got %T", result)
+	}
+	return response
+}
+
+func TestHandleToolCallAkumaQueryInteractiveAbstained(t *testing.T) {
+	// Kai v1 (spec §5.5): abstained is a normal result without isError, with
+	// both confirmed-decode arrays in text and structuredContent alike.
+	response := callAkumaQueryInteractiveFixture(t, `{
+		"status":"abstained",
+		"confirmedSemantics":[],
+		"driftedSemantics":[
+			{"id":"d1","version":2,"target":{"sourceSchema":"public","sourceTable":"orders","sourceColumn":"status_code"},"reason":"lookup_data_drifted"},
+			{"id":"d2","reason":"batch_limit_exceeded"}
+		]
+	}`)
+	if _, present := response["isError"]; present {
+		t.Fatalf("expected isError to be absent, got %#v", response["isError"])
+	}
+	content, ok := response["structuredContent"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("expected structured content, got %#v", response["structuredContent"])
+	}
+	if content["status"] != "abstained" {
+		t.Fatalf("unexpected status: %#v", content["status"])
+	}
+	if _, ok := content["result"]; ok {
+		t.Fatalf("abstained must carry no result, got %#v", content)
+	}
+	wantConfirmed := []interface{}{}
+	wantDrifted := []interface{}{
+		map[string]interface{}{"id": "d1", "version": float64(2), "target": map[string]interface{}{"sourceSchema": "public", "sourceTable": "orders", "sourceColumn": "status_code"}, "reason": "lookup_data_drifted"},
+		map[string]interface{}{"id": "d2", "reason": "batch_limit_exceeded"},
+	}
+	if !reflect.DeepEqual(content["confirmedSemantics"], wantConfirmed) || !reflect.DeepEqual(content["driftedSemantics"], wantDrifted) {
+		t.Fatalf("structured arrays changed: %#v %#v", content["confirmedSemantics"], content["driftedSemantics"])
+	}
+	textContent, ok := response["content"].([]map[string]string)
+	if !ok || len(textContent) != 1 {
+		t.Fatalf("expected one text content item, got %#v", response["content"])
+	}
+	var decodedText map[string]interface{}
+	if err := json.Unmarshal([]byte(textContent[0]["text"]), &decodedText); err != nil {
+		t.Fatalf("text content is not the envelope: %v", err)
+	}
+	if !reflect.DeepEqual(decodedText, content) {
+		t.Fatalf("text and structured content differ: %#v vs %#v", decodedText, content)
+	}
+}
+
+func TestHandleToolCallAkumaQueryInteractivePreservesConfirmedSemantics(t *testing.T) {
+	response := callAkumaQueryInteractiveFixture(t, `{
+		"status":"completed",
+		"result":{"sql":"SELECT 1"},
+		"confirmedSemantics":[{"id":"c1","version":3,"sourceSchema":"public","sourceTable":"orders","sourceColumn":"status_code","proofKind":"proven_join","confirmedBy":"u1","confirmedAt":"2026-12-01T00:00:00Z","promotionRecordDigest":"sha256:p"}],
+		"driftedSemantics":[]
+	}`)
+	if _, present := response["isError"]; present {
+		t.Fatalf("expected isError to be absent, got %#v", response["isError"])
+	}
+	content := response["structuredContent"].(map[string]interface{})
+	confirmed, ok := content["confirmedSemantics"].([]interface{})
+	if !ok || len(confirmed) != 1 || confirmed[0].(map[string]interface{})["proofKind"] != "proven_join" {
+		t.Fatalf("confirmedSemantics=%#v", content["confirmedSemantics"])
+	}
+}
+
+func TestHandleToolCallAkumaQueryInteractiveRejectsMalformedConfirmedDecodeArrays(t *testing.T) {
+	envelopes := map[string]string{
+		"completed": `"status":"completed","result":{"sql":"SELECT 1"}`,
+		"rejected":  `"status":"rejected","result":{"sql":"","error":"refused"}`,
+		"abstained": `"status":"abstained"`,
+	}
+	members := map[string]string{
+		`"confirmedSemantics":"none"`:        "interactive query response confirmedSemantics must be an array",
+		`"confirmedSemantics":{}`:            "interactive query response confirmedSemantics must be an array",
+		`"confirmedSemantics":[1]`:           "interactive query response confirmedSemantics entries must be objects",
+		`"confirmedSemantics":[null]`:        "interactive query response confirmedSemantics entries must be objects",
+		`"driftedSemantics":7`:               "interactive query response driftedSemantics must be an array",
+		`"driftedSemantics":["mac_invalid"]`: "interactive query response driftedSemantics entries must be objects",
+		// R2: every confirmed claim is complete; every drift well-formed.
+		`"confirmedSemantics":[{"id":"c1"}]`: "interactive query response confirmedSemantics entry incomplete",
+		`"confirmedSemantics":[{}]`:          "interactive query response confirmedSemantics entry incomplete",
+		`"confirmedSemantics":[{"id":"c1","version":1.5,"sourceSchema":"public","sourceTable":"orders","sourceColumn":"status_code","proofKind":"proven_join","confirmedBy":"u1","confirmedAt":"2026-12-01T00:00:00Z","promotionRecordDigest":"sha256:p"}]`: "interactive query response confirmedSemantics entry incomplete",
+		`"driftedSemantics":[{}]`:                                                                                 "interactive query response driftedSemantics entry malformed",
+		`"driftedSemantics":[{"id":"","reason":"mac_invalid"}]`:                                                   "interactive query response driftedSemantics entry malformed",
+		`"driftedSemantics":[{"reason":"mac_invalid","version":true}]`:                                            "interactive query response driftedSemantics entry malformed",
+		`"driftedSemantics":[{"reason":"mac_invalid","target":{"sourceSchema":"public","sourceTable":"orders"}}]`: "interactive query response driftedSemantics entry malformed",
+	}
+	for status, envelope := range envelopes {
+		for member, want := range members {
+			t.Run(status+"/"+member, func(t *testing.T) {
+				response := callAkumaQueryInteractiveFixture(t, `{`+envelope+`,`+member+`}`)
+				if isError, _ := response["isError"].(bool); !isError {
+					t.Fatalf("expected isError, got %#v", response)
+				}
+				textContent := response["content"].([]map[string]string)
+				if textContent[0]["text"] != want {
+					t.Fatalf("text=%q want %q", textContent[0]["text"], want)
+				}
+				if _, ok := response["structuredContent"]; ok {
+					t.Fatalf("malformed envelope must not pass through: %#v", response["structuredContent"])
+				}
+			})
+		}
+	}
+	confirmed := `[{"id":"c1","version":1,"sourceSchema":"public","sourceTable":"orders","sourceColumn":"status_code","proofKind":"proven_join","confirmedBy":"u1","confirmedAt":"2026-12-01T00:00:00Z","promotionRecordDigest":"sha256:p"}]`
+	for body, want := range map[string]string{
+		`{"status":"abstained","result":{"sql":"SELECT 1"},"confirmedSemantics":[],"driftedSemantics":[]}`: "interactive query abstained response must not include an answer",
+		`{"status":"abstained","result":{"sql":"","rows":[{"n":1}],"warnings":["w"]}}`:                     "interactive query abstained response must not include an answer",
+		`{"status":"abstained","result":{"sql":"","explanation":"counts","warnings":["w"]}}`:               "interactive query abstained response must not include an answer",
+		`{"status":"abstained","result":{"sql":""}}`:                                                       "interactive query abstained response must not include an answer",
+		`{"status":"abstained","result":"SELECT 1"}`:                                                       "interactive query response result must be an object",
+		`{"status":"abstained","confirmedSemantics":` + confirmed + `,"driftedSemantics":[]}`:              "interactive query abstained response must not include confirmedSemantics",
+		`{"status":"abstained","clarification":{"clarificationToken":"t"}}`:                                "interactive query abstained response must not include clarification or provenance",
+		`{"status":"abstained","provenance":{"provenanceFidelity":"full"}}`:                                "interactive query abstained response must not include clarification or provenance",
+		// R3: the placeholder is exactly {sql:"",warnings:[...]}; clarification
+		// and provenance are refused even when null; rejected carries no claim.
+		`{"status":"abstained","result":{"sql":"","warnings":["w"],"answer":"leaked"}}`: "interactive query abstained response must not include an answer",
+		`{"status":"abstained","result":{"SQL":"SELECT 1","sql":"","warnings":["w"]}}`:  "interactive query abstained response must not include an answer",
+		`{"status":"abstained","result":{"sql":"","warnings":["w"],"error":""}}`:        "interactive query abstained response must not include an answer",
+		`{"status":"abstained","result":{"warnings":["w"]}}`:                            "interactive query abstained response must not include an answer",
+		`{"status":"abstained","clarification":null}`:                                   "interactive query abstained response must not include clarification or provenance",
+		`{"status":"abstained","provenance":null}`:                                      "interactive query abstained response must not include clarification or provenance",
+		// Two-key results that are still not the placeholder: answer SQL, null
+		// SQL, empty warnings, and a blank or null warning.
+		`{"status":"abstained","result":{"sql":"SELECT 1","warnings":["w"]}}`:                                "interactive query abstained response must not include an answer",
+		`{"status":"abstained","result":{"sql":null,"warnings":["w"]}}`:                                      "interactive query abstained response must not include an answer",
+		`{"status":"abstained","result":{"sql":"","warnings":[]}}`:                                           "interactive query abstained response must not include an answer",
+		`{"status":"abstained","result":{"sql":"","warnings":[" "]}}`:                                        "interactive query abstained response must not include an answer",
+		`{"status":"abstained","result":{"sql":"","warnings":[null]}}`:                                       "interactive query abstained response must not include an answer",
+		`{"status":"rejected","result":{"sql":"","error":"refused"},"confirmedSemantics":` + confirmed + `}`: "interactive query rejected response must not include confirmedSemantics",
+	} {
+		response := callAkumaQueryInteractiveFixture(t, body)
+		if isError, _ := response["isError"].(bool); !isError {
+			t.Fatalf("%s must be a tool error, got %#v", body, response)
+		}
+		if text := response["content"].([]map[string]string)[0]["text"]; text != want {
+			t.Fatalf("%s: text=%q want %q", body, text, want)
+		}
+		if _, ok := response["structuredContent"]; ok {
+			t.Fatalf("%s must not pass through: %#v", body, response["structuredContent"])
+		}
+	}
+
+	// A future status keeps forward-compatible passthrough of reshaped arrays.
+	future := callAkumaQueryInteractiveFixture(t, `{"status":"deferred","confirmedSemantics":"reshaped"}`)
+	content, ok := future["structuredContent"].(map[string]interface{})
+	if !ok || content["confirmedSemantics"] != "reshaped" {
+		t.Fatalf("future status must pass through raw arrays, got %#v", future)
+	}
+}
+
+func TestToolDefinitionsDocumentAbstainedAndHTTPOnlyConfirmedDecodes(t *testing.T) {
+	var description string
+	for _, tool := range toolDefinitions() {
+		if strings.Contains(strings.ToLower(tool.Name), "confirmed") || strings.Contains(strings.ToLower(tool.Name), "decode") {
+			t.Fatalf("confirmed-decode management is HTTP-only; unexpected MCP tool %q", tool.Name)
+		}
+		if tool.Name == "akuma.query_interactive" {
+			description = tool.Description
+		}
+	}
+	for _, want := range []string{
+		"completed | needs_clarification | rejected | abstained",
+		"abstained (only when confirmed lookup decodes were enabled when the query executed; a clarification replay can return it after the flag changes) is also a normal result without isError",
+		"Its only result is an oversized clarification replay's warning-only placeholder (empty sql plus truncation warnings), which is also a normal result.",
+		"When enabled at execution, completed, rejected and abstained envelopes carry value-free confirmedSemantics and driftedSemantics arrays.",
+		"Confirmed-decode management (check, confirm, revoke, list) is HTTP-only and has no MCP tool.",
+	} {
+		if !strings.Contains(description, want) {
+			t.Fatalf("akuma.query_interactive description missing %q:\n%s", want, description)
+		}
+	}
+}
+
+func TestHandleToolCallAkumaQueryInteractiveAbstainedOversizedReplay(t *testing.T) {
+	// The backend's oversized abstained replay (empty SQL plus the truncation
+	// warning, no arrays) and a null result are normal results.
+	for _, body := range []string{
+		// buildAkumaOversizedReplayPlaceholderWithSQL("abstained", "", 1048577):
+		// one byte over the 1 MiB replay cap, as json.Marshal writes it.
+		`{"status":"abstained","result":{"sql":"","warnings":["result too large for idempotent replay (1048577 bytes \u003e 1048576-byte cap); the original consume returned the full result, but replays preserve only the SQL — re-execute it directly to recover the rows."]}}`,
+		`{"status":"abstained","result":null,"confirmedSemantics":[],"driftedSemantics":[]}`,
+	} {
+		response := callAkumaQueryInteractiveFixture(t, body)
+		if _, present := response["isError"]; present {
+			t.Fatalf("%s: expected isError to be absent, got %#v", body, response)
+		}
+		content, ok := response["structuredContent"].(map[string]interface{})
+		if !ok || content["status"] != "abstained" {
+			t.Fatalf("%s: structuredContent=%#v", body, response["structuredContent"])
+		}
 	}
 }
