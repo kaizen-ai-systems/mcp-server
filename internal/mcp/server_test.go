@@ -17,6 +17,88 @@ import (
 	"testing/iotest"
 )
 
+type tenantTestTransport struct{ requests []*http.Request }
+
+func (tr *tenantTestTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	tr.requests = append(tr.requests, r)
+	return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(
+		`{"status":"completed","result":{"sql":""},"tenantScope":{"verified":true}}`))}, nil
+}
+
+func TestTenantTokenTools(t *testing.T) {
+	list := func(s *Server) []toolDefinition {
+		t.Helper()
+		output, err := serveForTest(t, s, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var reply struct {
+			Result struct{ Tools []toolDefinition }
+		}
+		if err := json.Unmarshal([]byte(output), &reply); err != nil {
+			t.Fatal(err)
+		}
+		return reply.Result.Tools
+	}
+	const token = "kzt_v1.test.signature"
+	t.Setenv("KAIZEN_API_KEY", " \t"+token+"\n")
+	s := NewServer()
+	tr := &tenantTestTransport{}
+	s.client.httpClient.Transport = tr
+	tools := list(s)
+	if len(tools) != 1 || tools[0].Name != "akuma.query_interactive" ||
+		!strings.Contains(tools[0].Description, "tenant isolation") || strings.Contains(tools[0].Description, "management") ||
+		strings.Contains(strings.ToLower(tools[0].Description), "clarification") {
+		t.Fatalf("unexpected tenant tools: %+v", tools)
+	}
+	props := tools[0].InputSchema["properties"].(map[string]any)
+	if props["sourceId"] != nil || props["guardrails"] != nil || props["maxRows"] != nil || props["prompt"] == nil || props["clarificationToken"] == nil {
+		t.Fatalf("unexpected tenant properties: %v", props)
+	}
+	for _, tool := range append(toolDefinitions(), toolDefinition{Name: "unknown.private.tool"}) {
+		if tool.Name == "akuma.query_interactive" {
+			continue
+		}
+		input := fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":%q}}`, tool.Name)
+		output, err := serveForTest(t, s, strings.NewReader(input))
+		var reply jsonRPCResponse
+		if err != nil || json.Unmarshal([]byte(output), &reply) != nil || reply.Error == nil ||
+			reply.Error.Code != -32602 || reply.Error.Data != nil || reply.Result != nil ||
+			strings.Contains(output, token) || strings.Contains(output, tool.Name) || len(tr.requests) != 0 {
+			t.Fatalf("refusal for %s: %q, err %v, requests %d", tool.Name, output, err, len(tr.requests))
+		}
+	}
+	for _, override := range []string{`"guardrails":{}`, `"maxRows":1`, `"guardrails":null`, `"maxRows":null`} {
+		input := `{"name":"akuma.query_interactive","arguments":{"dialect":"postgres","prompt":"count sales",` + override + `}}`
+		result, rpcErr := s.handleToolCall(json.RawMessage(input))
+		if result != nil || rpcErr == nil || rpcErr.Code != -32602 || len(tr.requests) != 0 {
+			t.Fatalf("tenant override %s: %v %v, requests %d", override, result, rpcErr, len(tr.requests))
+		}
+	}
+	for _, args := range []string{`{"dialect":"postgres","prompt":"count sales"}`,
+		`{"clarificationToken":"issued","optionId":"all","idempotencyKey":"retry"}`} {
+		result, rpcErr := s.handleToolCall(json.RawMessage(`{"name":"akuma.query_interactive","arguments":` + args + `}`))
+		if rpcErr != nil || result == nil || result.(map[string]any)["isError"] == true {
+			t.Fatalf("interactive: %v %v", result, rpcErr)
+		}
+	}
+	if len(tr.requests) != 2 || tr.requests[1].Header.Get("Idempotency-Key") != "retry" {
+		t.Fatalf("unexpected interactive requests: %v", tr.requests)
+	}
+	for _, req := range tr.requests {
+		if req.Method != "POST" || req.URL.Path != "/v1/akuma/queries/interactive" || req.Header.Get("Authorization") != "Bearer "+token {
+			t.Fatal("wrong tenant request")
+		}
+	}
+	t.Setenv("KAIZEN_API_KEY", "kz_owner")
+	owner := NewServer()
+	got, err := json.Marshal(list(owner))
+	want, wantErr := json.Marshal(toolDefinitions())
+	if err != nil || wantErr != nil || !bytes.Equal(got, want) {
+		t.Fatal("owner tool catalog changed")
+	}
+}
+
 func TestToolDefinitionsIncludesAkumaSchema(t *testing.T) {
 	tools := toolDefinitions()
 	found := false
@@ -1648,6 +1730,42 @@ func TestHandleToolCallAkumaQueryInteractivePreservesConfirmedSemantics(t *testi
 	}
 }
 
+func TestValidateAkumaInteractiveInlineProofs(t *testing.T) {
+	for _, proof := range []string{"proven_inline_case", "proven_inline_case_and_literal"} {
+		var body map[string]interface{}
+		err := json.Unmarshal([]byte(`{
+			"status":"completed","result":{"sql":"SELECT 1"},
+			"confirmedSemantics":[{"id":"c1","version":3,"sourceSchema":"public","sourceTable":"orders","sourceColumn":"status_code",
+				"proofKind":"`+proof+`","confirmedBy":"u1","confirmedAt":"2026-12-01T00:00:00Z","promotionRecordDigest":"sha256:p"}],
+			"driftedSemantics":[{"reason":"unmapped_source_code"}]
+		}`), &body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := validateAkumaInteractiveResponse(body); err != nil {
+			t.Errorf("%s: %v", proof, err)
+		}
+	}
+}
+
+func TestValidateAkumaDriftedTargetKind(t *testing.T) {
+	for members, valid := range map[string]bool{
+		``: true, `"kind":"lookup_table",`: true, `"kind":"inline_dictionary",`: true,
+		`"kind":null,`: false, `"kind":"",`: false, `"kind":"other",`: false,
+		`"kind":"inline_dictionary","categoryOrScope":null,`: false,
+		`"kind":"inline_dictionary","categoryOrScope":"x",`:  false,
+	} {
+		var body map[string]interface{}
+		if err := json.Unmarshal([]byte(`{"driftedSemantics":[{"reason":"schema_drifted","target":{`+members+
+			`"sourceSchema":"public","sourceTable":"orders","sourceColumn":"status_code"}}]}`), &body); err != nil {
+			t.Fatal(err)
+		}
+		if err := validateAkumaConfirmedDecodeArrays(body); (err == nil) != valid {
+			t.Errorf("drift target %q valid=%t, error=%v", members, valid, err)
+		}
+	}
+}
+
 func TestHandleToolCallAkumaQueryInteractiveRejectsMalformedConfirmedDecodeArrays(t *testing.T) {
 	envelopes := map[string]string{
 		"completed": `"status":"completed","result":{"sql":"SELECT 1"}`,
@@ -1746,7 +1864,7 @@ func TestToolDefinitionsDocumentAbstainedAndHTTPOnlyConfirmedDecodes(t *testing.
 	}
 	for _, want := range []string{
 		"completed | needs_clarification | rejected | abstained",
-		"abstained (only when confirmed lookup decodes were enabled when the query executed; a clarification replay can return it after the flag changes) is also a normal result without isError",
+		"abstained (only when confirmed decodes were enabled when the query executed; a clarification replay can return it after the flag changes) is also a normal result without isError",
 		"Its only result is an oversized clarification replay's warning-only placeholder (empty sql plus truncation warnings), which is also a normal result.",
 		"When enabled at execution, completed, rejected and abstained envelopes carry value-free confirmedSemantics and driftedSemantics arrays.",
 		"Confirmed-decode management (check, confirm, revoke, list) is HTTP-only and has no MCP tool.",

@@ -26,6 +26,31 @@ type Server struct {
 	client *kaizenAPIClient
 }
 
+const interactiveTool = "akuma.query_interactive"
+
+func (s *Server) tenantOnly() bool {
+	return s.client != nil && strings.HasPrefix(strings.TrimSpace(s.client.apiKey), "kzt_v1.")
+}
+
+func (s *Server) tools() []toolDefinition {
+	tools := toolDefinitions()
+	if !s.tenantOnly() {
+		return tools
+	}
+	for _, tool := range tools {
+		if tool.Name == interactiveTool {
+			tool.Description = "Ask a question about your organization's data. Supply dialect postgres and a prompt. The server fixes the source and enforces tenant isolation. If the server abstains, present no answer."
+			props := tool.InputSchema["properties"].(map[string]interface{})
+			delete(props, "sourceId")
+			delete(props, "guardrails")
+			delete(props, "maxRows")
+			props["dialect"] = map[string]interface{}{"type": "string", "enum": []string{"postgres"}}
+			return []toolDefinition{tool}
+		}
+	}
+	return []toolDefinition{}
+}
+
 func NewServer() *Server {
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{
 		Level: slog.LevelInfo,
@@ -87,7 +112,7 @@ func (s *Server) Serve() error {
 		case "ping":
 			result = map[string]interface{}{}
 		case "tools/list":
-			result = map[string]interface{}{"tools": toolDefinitions()}
+			result = map[string]interface{}{"tools": s.tools()}
 		case "tools/call":
 			result, rpcErr = s.handleToolCall(req.Params)
 		default:
@@ -147,6 +172,16 @@ func (s *Server) handleToolCall(raw json.RawMessage) (interface{}, *jsonRPCError
 	var params toolsCallParams
 	if err := json.Unmarshal(raw, &params); err != nil {
 		return nil, &jsonRPCError{Code: -32602, Message: "invalid tool call params", Data: err.Error()}
+	}
+	if s.tenantOnly() {
+		if params.Name != interactiveTool {
+			return nil, &jsonRPCError{Code: -32602, Message: "tool unavailable"}
+		}
+		for _, name := range []string{"guardrails", "maxRows"} {
+			if _, supplied := params.Arguments[name]; supplied {
+				return nil, &jsonRPCError{Code: -32602, Message: "query override unavailable"}
+			}
+		}
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -390,6 +425,12 @@ func validateAkumaConfirmedDecodeArrays(data map[string]interface{}) error {
 				target, ok := entry["target"].(map[string]interface{})
 				if !ok || !nonEmptyStrings(target, "sourceSchema", "sourceTable", "sourceColumn") {
 					valid = false
+				}
+				if kind, present := target["kind"]; present {
+					_, scoped := target["categoryOrScope"]
+					if kind != "lookup_table" && (kind != "inline_dictionary" || scoped) {
+						valid = false
+					}
 				}
 			}
 			if !valid {

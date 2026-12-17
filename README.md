@@ -4,6 +4,8 @@ Model Context Protocol (MCP) server for Kaizen APIs over stdio.
 
 ## Available tools
 
+An owner API key exposes the following catalog. A tenant token selects [tenant-only MCP](#tenant-scoping-postgresql-only).
+
 - `akuma.query`
 - `akuma.query_interactive`
 - `akuma.explain`
@@ -44,7 +46,9 @@ Model Context Protocol (MCP) server for Kaizen APIs over stdio.
 
 Both query tools accept `guardrails.allowTables` in every mode. A nonempty list
 requires every physical name in generated SQL to match an entry, including comma
-joins, subqueries and CTE bodies. Empty or omitted disables this check. API
+joins, subqueries and CTE bodies. An empty or omitted list disables this check
+except on sample sources. Orders Sample always limits queries to `public.orders`
+and `public.order_statuses`. A nonempty list can only narrow that set. API
 extraction supports the `postgres`/`mysql` SELECT subset only; other dialects,
 invalid/unclassified SQL, multiple statements, SQL over 128 KiB, Postgres locking
 clauses, and MySQL backslashes or version comments (`/*!`) are rejected with the
@@ -72,13 +76,53 @@ runtime search-path resolution. See the [API documentation](https://www.kaizenai
 
 `needs_clarification` envelopes carry a `clarification` object instead of `result`. Each clarification includes a server-issued `clarificationToken`, a short `question`, an `expiresAt` timestamp, and a list of `options` (each with `id`, `label`, and optional `description`). This is a normal follow-up result without `isError`: the full envelope appears in both text and `structuredContent` so the host LLM can present the choices and obtain the user's selection.
 
-When confirmed lookup decodes (default-off) were enabled as the query executed, `completed`, `rejected`, and `abstained` envelopes carry `confirmedSemantics` and `driftedSemantics` arrays, possibly empty. Both are value-free: `confirmedSemantics` lists owner-confirmed decodes the final executed SQL was proven to apply (non-empty only on `completed`), and `driftedSemantics` lists confirmed decodes that were not used, each with a fixed `reason`. `abstained` is a normal result without `isError`: the answer depended on a confirmed meaning the server could not prove, so the envelope has no `result`, `clarification`, or `provenance`, and the host must present no answer. The one exception is the oversized-replay placeholder: a clarification replay whose persisted `abstained` envelope exceeded the replay cap returns `{"status":"abstained","result":{"sql":"","warnings":["..."]}}` (empty `sql`, a truncation warning, no answer data, and neither array), which is also a normal result without `isError`. The full envelope appears in both text and `structuredContent`. A `confirmedSemantics` entry must carry all nine fields (`id`, `version` of at least 1, `sourceSchema`, `sourceTable`, `sourceColumn`, `proofKind`, `confirmedBy`, `confirmedAt`, `promotionRecordDigest`), and a `driftedSemantics` entry a non-empty `reason` plus, when present, a non-empty `id`, a `version` of at least 1, and a complete `target`; anything else is a tool error. Arrays follow the flag state when the query executed: a clarification replay returns the persisted envelope even if the flag has since changed. Managing confirmed decodes (check, confirm, revoke, list) is HTTP-only; there are no MCP tools for it.
+When confirmed decodes (lookup tables or inline dictionaries, default-off) were enabled as the query executed, `completed`, `rejected`, and `abstained` envelopes carry `confirmedSemantics` and `driftedSemantics` arrays, possibly empty. Both are value-free: `confirmedSemantics` lists owner-confirmed decodes the final executed SQL was proven to apply (non-empty only on `completed`), and `driftedSemantics` lists confirmed decodes that were not used, each with a fixed `reason`. `abstained` is a normal result without `isError`: the server could not prove a required meaning or tenant scope, so the envelope has no `result`, `clarification`, or `provenance`, and the host must present no answer. The one exception is the oversized-replay placeholder: a clarification replay whose persisted `abstained` envelope exceeded the replay cap returns `{"status":"abstained","result":{"sql":"","warnings":["..."]}}` (empty `sql`, a truncation warning, no answer data, and neither array), which is also a normal result without `isError`. The full envelope appears in both text and `structuredContent`. A `confirmedSemantics` entry must carry all nine fields (`id`, `version` of at least 1, `sourceSchema`, `sourceTable`, `sourceColumn`, `proofKind`, `confirmedBy`, `confirmedAt`, `promotionRecordDigest`), and a `driftedSemantics` entry a non-empty `reason` plus, when present, a non-empty `id`, a `version` of at least 1, and a complete `target`; anything else is a tool error. Arrays follow the flag state when the query executed: a clarification replay returns the persisted envelope even if the flag has since changed. Inline CASE proofs use `proven_inline_case` or `proven_inline_case_and_literal`. Managing confirmed decodes (check, confirm, revoke, list) is HTTP-only; there are no MCP tools for it.
 
 To consume a clarification, call `akuma.query_interactive` again with `clarificationToken`, `optionId`, and `idempotencyKey` arguments (no `dialect`/`prompt` needed; the token identifies the pending clarification). The MCP forwards `idempotencyKey` to the API as the `Idempotency-Key` header. Same token + same `optionId` + same `idempotencyKey` replays the persisted result; a different `idempotencyKey`, or a different `optionId` with the same key, is rejected (409). A change to the source schema after issuance is rejected with 409 and the user must restart the query flow. Unconsumed tokens expire at their `expiresAt` timestamp (410); after a consume, the result is retained for replay for 24 hours, after which replays return 404.
 
 The `akuma.query` tool remains supported for existing clients with its flat success response and text-only MCP error surface. Use `akuma.query_interactive` for new MCP integrations that need interactive statuses, the clarification flow, or typed non-2xx Akuma error bodies in `structuredContent`.
 
 Non-JSON HTTP error bodies report the HTTP status without including the raw body. Where a tool preserves typed error bodies, a non-JSON or null body becomes an empty `structuredContent` object.
+
+## Tenant scoping (PostgreSQL only)
+
+On your backend, use a database-backed owner API key with tenant scoping
+enabled. For a connected source with one schema per tenant, configure the
+policy once. Mint a token for the authenticated organization's schema.
+
+```http
+PUT /v1/akuma/sources/{id}/tenant-policy
+Authorization: Bearer YOUR_OWNER_API_KEY
+Content-Type: application/json
+
+{"mode":"schema_per_tenant","tenantSchemaPrefix":"org_"}
+
+POST /v1/akuma/sources/{id}/tenant-tokens
+Authorization: Bearer YOUR_OWNER_API_KEY
+Content-Type: application/json
+
+{"tenantSchema":"org_a","ttlSeconds":3600}
+```
+
+Set the embedded server's `KAIZEN_API_KEY` to the returned `kzt_v1.` token.
+Keep the owner key on the backend. Tenant-only MCP lists and accepts only
+`akuma.query_interactive`. The token binds the source and tenant. Omit
+`sourceId`, `guardrails` and `maxRows`.
+
+```json
+{"name":"akuma.query_interactive","arguments":{"dialect":"postgres","prompt":"How many orders did we receive this week?","mode":"sql-and-results"}}
+```
+
+A completed response can include a value-free `tenantScope` receipt.
+If the result is `abstained` with `code: tenant_scope_unproven`, present no
+answer.
+
+## Unanswered questions
+
+Owners can review recurring refusals for any source they own through
+`GET /v1/akuma/sources/{id}/unanswered-questions?window=7d&scope=scoped`.
+Groups containing tenant events have `samplePrompt: null`. These owner
+operations are available only over HTTP.
 
 ## Required environment variables
 

@@ -38,7 +38,8 @@ func (c *kaizenAPIClient) call(ctx context.Context, method, path string, payload
 // keys are added verbatim; trimmed empty values are skipped so callers can
 // pass unconditional maps.
 func (c *kaizenAPIClient) callWithHeaders(ctx context.Context, method, path string, payload interface{}, headers map[string]string) (map[string]interface{}, error) {
-	if strings.TrimSpace(c.apiKey) == "" {
+	apiKey := strings.TrimSpace(c.apiKey)
+	if apiKey == "" {
 		return nil, fmt.Errorf("KAIZEN_API_KEY is not set")
 	}
 
@@ -55,7 +56,7 @@ func (c *kaizenAPIClient) callWithHeaders(ctx context.Context, method, path stri
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
-	req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	req.Header.Set("Authorization", "Bearer "+apiKey)
 	req.Header.Set("User-Agent", fmt.Sprintf("%s/%s", serverName, serverVersion))
 	if payload != nil && method != http.MethodGet {
 		req.Header.Set("Content-Type", "application/json")
