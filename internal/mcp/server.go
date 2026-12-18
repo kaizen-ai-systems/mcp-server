@@ -177,7 +177,7 @@ func (s *Server) handleToolCall(raw json.RawMessage) (interface{}, *jsonRPCError
 		if params.Name != interactiveTool {
 			return nil, &jsonRPCError{Code: -32602, Message: "tool unavailable"}
 		}
-		for _, name := range []string{"guardrails", "maxRows"} {
+		for _, name := range []string{"sourceId", "guardrails", "maxRows"} {
 			if _, supplied := params.Arguments[name]; supplied {
 				return nil, &jsonRPCError{Code: -32602, Message: "query override unavailable"}
 			}
@@ -343,9 +343,8 @@ func (s *Server) callAkumaQueryInteractive(ctx context.Context, args map[string]
 		}
 	}
 
-	// Interactive keeps its own call path because it preserves typed non-2xx
-	// bodies; completed, needs_clarification and abstained are normal results,
-	// while rejected and future HTTP 200 statuses remain MCP tool errors.
+	// Owner clients can inspect typed error bodies. Tenant clients must never
+	// receive upstream diagnostics, even in the text version of a tool error.
 	data, err := s.callPreservingTypedBodyWithHeaders(ctx, http.MethodPost, "/v1/akuma/queries/interactive", payload, headers, []int{
 		http.StatusBadRequest,
 		http.StatusUnauthorized,
@@ -360,6 +359,12 @@ func (s *Server) callAkumaQueryInteractive(ctx context.Context, args map[string]
 		http.StatusGatewayTimeout,
 		http.StatusInternalServerError,
 	})
+	if s.tenantOnly() {
+		if err != nil {
+			return nil, errors.New("tenant query failed")
+		}
+		return tenantInteractiveResponse(data)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -370,6 +375,72 @@ func (s *Server) callAkumaQueryInteractive(ctx context.Context, args map[string]
 		return nil, &typedBodyError{Status: http.StatusOK, Body: data, Msg: fmt.Sprintf("interactive query %s", data["status"])}
 	}
 	return data, nil
+}
+
+// Filter once, before handleToolCall builds both text and structuredContent.
+func tenantInteractiveResponse(data map[string]any) (map[string]any, error) {
+	status, _ := data["status"].(string)
+	switch status {
+	case "completed":
+		scope, _ := data["tenantScope"].(map[string]any)
+		code, hasCode := data["code"]
+		if (hasCode && code != "") || !validTenantScope(scope) {
+			return nil, errors.New("tenant scope could not be verified")
+		}
+		// Validate the full claims before removing owner-only fields.
+		if err := validateAkumaInteractiveResponse(data); err != nil {
+			return nil, err
+		}
+		claims, _ := data["confirmedSemantics"].([]any)
+		for _, claim := range claims {
+			entry := claim.(map[string]any)
+			delete(entry, "confirmedBy")
+			delete(entry, "confirmedAt")
+			delete(entry, "promotionRecordDigest")
+		}
+		return data, nil
+	case "needs_clarification":
+		if err := validateAkumaInteractiveResponse(data); err != nil {
+			return nil, err
+		}
+		return map[string]any{"status": status, "clarification": data["clarification"]}, nil
+	case "abstained":
+		reply := map[string]any{"status": status}
+		if code, ok := data["code"].(string); ok {
+			reply["code"] = code
+		}
+		return reply, nil
+	default:
+		if status != "rejected" {
+			status = "unsupported"
+		}
+		return nil, &typedBodyError{Status: http.StatusOK, Body: map[string]any{"status": status}, Msg: "tenant query " + status}
+	}
+}
+
+func validTenantScope(scope map[string]any) bool {
+	if scope["verified"] != true || !validTableCount(scope["scopedTables"]) || !validTableCount(scope["sharedReferenceTables"]) {
+		return false
+	}
+	switch scope["mode"] {
+	case "column_ast", "schema_per_tenant":
+		return scope["rlsArmed"] == false && scope["checker"] == "sql_parser_pg"
+	case "column_ast_and_rls":
+		return scope["rlsArmed"] == true && scope["checker"] == "sql_parser_pg+db_txn"
+	default:
+		return false
+	}
+}
+
+func validTableCount(value any) bool {
+	switch v := value.(type) {
+	case float64:
+		return v >= 0 && math.Trunc(v) == v
+	case int:
+		return v >= 0
+	default:
+		return false
+	}
 }
 
 // nonEmptyStrings reports whether every named member is a non-blank string.
@@ -517,9 +588,7 @@ func validateAkumaInteractiveResponse(data map[string]interface{}) error {
 	if (status == "completed" || status == "rejected") && !hasResult {
 		return fmt.Errorf("interactive query response missing result")
 	}
-	// Kai v1: completed, rejected and abstained carry the confirmed-decode
-	// arrays (spec §5.5) whenever the server sends them, typed as the SDKs
-	// type them.
+	// Validate confirmed-decode arrays on the statuses that define them.
 	if status == "completed" || status == "rejected" || status == "abstained" {
 		if err := validateAkumaConfirmedDecodeArrays(data); err != nil {
 			return err
@@ -557,10 +626,7 @@ func validateAkumaInteractiveResponse(data map[string]interface{}) error {
 		if strings.TrimSpace(errorText) != "" {
 			return fmt.Errorf("interactive query completed response must not include error")
 		}
-		// PR 1c: provenance is defined only for completed results; require the
-		// object shape only there (same forward-compat scoping as the SDKs —
-		// a future status may reshape the field, and it passes through to the
-		// structured content either way).
+		// Only completed results define the shape of provenance.
 		if provenance, hasProvenance := data["provenance"]; hasProvenance && provenance != nil {
 			provenanceMap, ok := provenance.(map[string]interface{})
 			if !ok {

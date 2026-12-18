@@ -17,12 +17,15 @@ import (
 	"testing/iotest"
 )
 
+const tenantReceipt = `{"verified":true,"mode":"column_ast","rlsArmed":false,"checker":"sql_parser_pg",
+	"scopedTables":1,"sharedReferenceTables":0}`
+
 type tenantTestTransport struct{ requests []*http.Request }
 
 func (tr *tenantTestTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	tr.requests = append(tr.requests, r)
 	return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(
-		`{"status":"completed","result":{"sql":""},"tenantScope":{"verified":true}}`))}, nil
+		`{"status":"completed","result":{"sql":""},"tenantScope":` + tenantReceipt + `}`))}, nil
 }
 
 func TestTenantTokenTools(t *testing.T) {
@@ -68,7 +71,7 @@ func TestTenantTokenTools(t *testing.T) {
 			t.Fatalf("refusal for %s: %q, err %v, requests %d", tool.Name, output, err, len(tr.requests))
 		}
 	}
-	for _, override := range []string{`"guardrails":{}`, `"maxRows":1`, `"guardrails":null`, `"maxRows":null`} {
+	for _, override := range []string{`"sourceId":"other"`, `"sourceId":null`, `"guardrails":{}`, `"maxRows":1`, `"guardrails":null`, `"maxRows":null`} {
 		input := `{"name":"akuma.query_interactive","arguments":{"dialect":"postgres","prompt":"count sales",` + override + `}}`
 		result, rpcErr := s.handleToolCall(json.RawMessage(input))
 		if result != nil || rpcErr == nil || rpcErr.Code != -32602 || len(tr.requests) != 0 {
@@ -96,6 +99,99 @@ func TestTenantTokenTools(t *testing.T) {
 	want, wantErr := json.Marshal(toolDefinitions())
 	if err != nil || wantErr != nil || !bytes.Equal(got, want) {
 		t.Fatal("owner tool catalog changed")
+	}
+}
+
+func TestTenantInteractiveResponse(t *testing.T) {
+	const private = `"result":{"sql":"private SQL","rows":[{"value":"private row"}]}`
+	const rejected = `"result":{"sql":"private SQL","error":"private error"}`
+	const completed = `{"status":"completed","tenantScope":` + tenantReceipt + `,`
+	const verified = completed + `"result":{"sql":"SELECT 1"},
+		"confirmedSemantics":[{"id":"c1","version":1,"sourceSchema":"public","sourceTable":"orders",
+		"sourceColumn":"status","proofKind":"proven_join","confirmedBy":"private owner",
+		"confirmedAt":"private timestamp","promotionRecordDigest":"private digest"}]}`
+	const rlsReceipt = `{"verified":true,"mode":"column_ast_and_rls","rlsArmed":true,"checker":"sql_parser_pg+db_txn",
+		"scopedTables":1,"sharedReferenceTables":0}`
+	withRLS := strings.Replace(verified, tenantReceipt, rlsReceipt, 1)
+	invalid := func(field, replacement string) string {
+		return strings.Replace(completed, field, replacement, 1) + private + `}`
+	}
+	for _, tc := range []struct {
+		name, body string
+		httpStatus int
+		wantError  bool
+		wantStatus string
+	}{
+		{"verified", verified, 200, false, "completed"},
+		{"verified with RLS", withRLS, 200, false, "completed"},
+		{"verified schema", strings.Replace(verified, "column_ast", "schema_per_tenant", 1), 200, false, "completed"},
+		{"missing receipt", `{"status":"completed",` + private + `}`, 200, true, ""},
+		{"incomplete receipt", `{"status":"completed","tenantScope":{"verified":true},` + private + `}`, 200, true, ""},
+		{"unverified", invalid(`"verified":true`, `"verified":false`), 200, true, ""},
+		{"wrong type", invalid(`"verified":true`, `"verified":"true"`), 200, true, ""},
+		{"unknown mode", invalid("column_ast", "unknown"), 200, true, ""},
+		{"missing RLS flag", invalid(`"rlsArmed":false,`, ""), 200, true, ""},
+		{"unexpected RLS", invalid(`"rlsArmed":false`, `"rlsArmed":true`), 200, true, ""},
+		{"mode requires RLS", strings.Replace(withRLS, `"rlsArmed":true`, `"rlsArmed":false`, 1), 200, true, ""},
+		{"wrong RLS checker", strings.Replace(withRLS, "+db_txn", "", 1), 200, true, ""},
+		{"wrong non-RLS checker", invalid("sql_parser_pg", "sql_parser_pg+db_txn"), 200, true, ""},
+		{"fractional count", invalid(`"scopedTables":1`, `"scopedTables":0.5`), 200, true, ""},
+		{"negative count", invalid(`"sharedReferenceTables":0`, `"sharedReferenceTables":-1`), 200, true, ""},
+		{"missing count", invalid(`"scopedTables":1,`, ""), 200, true, ""},
+		{"unproven code", completed + `"code":"tenant_scope_unproven",` + private + `}`, 200, true, ""},
+		{"other error code", completed + `"code":"other",` + private + `}`, 200, true, ""},
+		{"rejected", `{"status":"rejected",` + rejected + `}`, 200, true, "rejected"},
+		{"future", `{"status":"private future",` + rejected + `}`, 200, true, "unsupported"},
+		{"abstained", `{"status":"abstained","code":"tenant_scope_unproven","explanation":"private",` + private + `}`, 200, false, "abstained"},
+		{"upstream error", `{"error":"private error",` + private + `}`, 403, true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.httpStatus)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer api.Close()
+			s := &Server{client: &kaizenAPIClient{baseURL: api.URL, apiKey: "kzt_v1.test.signature", httpClient: api.Client()}}
+			result, rpcErr := s.handleToolCall(json.RawMessage(`{"name":"akuma.query_interactive","arguments":{"dialect":"postgres","prompt":"orders?"}}`))
+			if rpcErr != nil {
+				t.Fatal(rpcErr)
+			}
+			reply := result.(map[string]any)
+			encoded, err := json.Marshal(reply)
+			if err != nil || bytes.Contains(encoded, []byte("private")) || (reply["isError"] == true) != tc.wantError {
+				t.Fatalf("unsafe or unexpected tool result: %s, %v", encoded, err)
+			}
+			content, _ := reply["structuredContent"].(map[string]any)
+			if tc.wantStatus == "" {
+				if content != nil {
+					t.Fatalf("unexpected structured content: %v", content)
+				}
+				return
+			}
+			if content["status"] != tc.wantStatus {
+				t.Fatalf("unexpected status: %v", content)
+			}
+			switch tc.wantStatus {
+			case "completed":
+				claim := content["confirmedSemantics"].([]any)[0].(map[string]any)
+				if claim["proofKind"] != "proven_join" || content["result"].(map[string]any)["sql"] != "SELECT 1" {
+					t.Fatalf("missing verified answer or proof: %v", content)
+				}
+				for _, field := range []string{"confirmedBy", "confirmedAt", "promotionRecordDigest"} {
+					if bytes.Contains(encoded, []byte(field)) {
+						t.Fatalf("exposed %s: %s", field, encoded)
+					}
+				}
+			case "abstained":
+				if len(content) != 2 || content["code"] != "tenant_scope_unproven" {
+					t.Fatalf("unexpected abstention: %v", content)
+				}
+			default:
+				if len(content) != 1 {
+					t.Fatalf("expected only status: %v", content)
+				}
+			}
+		})
 	}
 }
 
@@ -490,9 +586,7 @@ func TestHandleToolCallAkumaQueryInteractiveMalformedEnvelopeReturnsToolError(t 
 	}
 }
 
-// PR 1c: a completed envelope with a provenance object passes validation and
-// the provenance is mirrored into structuredContent; a non-object provenance on
-// a completed envelope is a tool error.
+// Completed answers preserve provenance in structuredContent.
 func TestHandleToolCallAkumaQueryInteractiveProvenance(t *testing.T) {
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"status":"completed","result":{"sql":"SELECT u.name FROM users u"},"provenance":{"provenanceFidelity":"full","dialect":"postgres","tables":["users"],"joins":[],"filters":[],"projections":[{"expression":"u.name"}],"aggregations":{"groupBy":[],"functions":[]},"warnings":[]}}`))
@@ -626,9 +720,7 @@ func TestHandleToolCallAkumaQueryInteractiveRejectsProvenanceWithoutFidelity(t *
 }
 
 func TestHandleToolCallAkumaQueryInteractiveRejectsNullResult(t *testing.T) {
-	// PR 1b: needs_clarification is now a real status with required
-	// `clarification` shape. Use a known-but-result-required status (rejected)
-	// to keep coverage of the "result: null is malformed" branch.
+	// A rejected query requires a non-null result.
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"status":"rejected","result":null}`))
 	}))
@@ -671,10 +763,7 @@ func TestHandleToolCallAkumaQueryInteractiveRejectsNullResult(t *testing.T) {
 }
 
 func TestHandleToolCallAkumaQueryInteractiveAllowsFutureStatusWithoutResult(t *testing.T) {
-	// Use a genuinely future, never-shipped status so this test covers the
-	// generic forward-compat passthrough branch (envelope mirrored into
-	// structuredContent + isError=true) without colliding with PR 1b's known
-	// statuses.
+	// Owner mode preserves future envelopes as structured tool errors.
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"status":"deferred"}`))
 	}))
@@ -1669,8 +1758,7 @@ func callAkumaQueryInteractiveFixture(t *testing.T, body string) map[string]inte
 }
 
 func TestHandleToolCallAkumaQueryInteractiveAbstained(t *testing.T) {
-	// Kai v1 (spec §5.5): abstained is a normal result without isError, with
-	// both confirmed-decode arrays in text and structuredContent alike.
+	// Owner mode keeps both arrays in the text and structured response.
 	response := callAkumaQueryInteractiveFixture(t, `{
 		"status":"abstained",
 		"confirmedSemantics":[],

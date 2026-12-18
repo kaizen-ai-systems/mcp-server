@@ -2,6 +2,15 @@
 
 Model Context Protocol (MCP) server for Kaizen APIs over stdio.
 
+## Examples
+
+The [tenant-only guide](examples/tenant-only-mcp/README.md) covers owner and tenant modes.
+Start with the [Claude Desktop](examples/tenant-only-mcp/claude_desktop_config.json)
+or [Cursor](examples/tenant-only-mcp/cursor_mcp.json) config, run the
+[offline smoke test](examples/tenant-only-mcp/smoke_tenant_mcp.py), or
+[mint a token and launch the server](examples/tenant-only-mcp/run-tenant-mcp.sh)
+on a trusted backend. The server and examples use the [MIT license](LICENSE).
+
 ## Available tools
 
 An owner API key exposes the following catalog. A tenant token selects [tenant-only MCP](#tenant-scoping-postgresql-only).
@@ -107,15 +116,20 @@ Content-Type: application/json
 Set the embedded server's `KAIZEN_API_KEY` to the returned `kzt_v1.` token.
 Keep the owner key on the backend. Tenant-only MCP lists and accepts only
 `akuma.query_interactive`. The token binds the source and tenant. Omit
-`sourceId`, `guardrails` and `maxRows`.
+`sourceId`, `guardrails` and `maxRows`. A call that supplies one is refused
+with JSON-RPC error `-32602`.
 
 ```json
 {"name":"akuma.query_interactive","arguments":{"dialect":"postgres","prompt":"How many orders did we receive this week?","mode":"sql-and-results"}}
 ```
 
-A completed response can include a value-free `tenantScope` receipt.
-If the result is `abstained` with `code: tenant_scope_unproven`, present no
-answer.
+Tenant-only MCP returns a completed answer only with a verified, value-free
+`tenantScope` receipt. Without one, the tool returns an error and no answer.
+It removes `confirmedBy`, `confirmedAt` and `promotionRecordDigest` from
+`confirmedSemantics`. A `rejected` result returns only its status, without SQL
+or error text. An unrecognized status returns `unsupported`, and a failed
+request returns no upstream detail. If the result is `abstained` with
+`code: tenant_scope_unproven`, present no answer.
 
 ## Unanswered questions
 
@@ -131,10 +145,9 @@ export KAIZEN_API_BASE_URL=https://api.kaizenaisystems.com
 export KAIZEN_API_KEY=your-platform-key
 ```
 
-## Run (from source)
+## Run from the repository root
 
 ```bash
-cd cmd/mcp
 go run .
 ```
 
@@ -185,7 +198,6 @@ mcp-server
 ## Local validation
 
 ```bash
-cd cmd/mcp
 go test ./...
 ```
 
