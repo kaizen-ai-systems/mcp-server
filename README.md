@@ -13,7 +13,7 @@ on a trusted backend. The server and examples use the [MIT license](LICENSE).
 
 ## Available tools
 
-An owner API key exposes the following catalog. A tenant token selects [tenant-only MCP](#tenant-scoping-postgresql-only).
+An owner API key exposes the following catalog. A tenant token selects [tenant-only MCP](#tenant-scoping).
 
 - `akuma.query`
 - `akuma.query_interactive`
@@ -93,7 +93,7 @@ The `akuma.query` tool remains supported for existing clients with its flat succ
 
 Non-JSON HTTP error bodies report the HTTP status without including the raw body. Where a tool preserves typed error bodies, a non-JSON or null body becomes an empty `structuredContent` object.
 
-## Tenant scoping (PostgreSQL only)
+## Tenant scoping
 
 On your backend, use a database-backed owner API key with tenant scoping
 enabled. For a connected source with one schema per tenant, configure the
@@ -123,13 +123,38 @@ with JSON-RPC error `-32602`.
 {"name":"akuma.query_interactive","arguments":{"dialect":"postgres","prompt":"How many orders did we receive this week?","mode":"sql-and-results"}}
 ```
 
+Every tenant call must name its `dialect`, `postgres` or `mysql`, even a
+clarification consume. Any other value is refused before a request is sent.
+
 Tenant-only MCP returns a completed answer only with a verified, value-free
-`tenantScope` receipt. Without one, the tool returns an error and no answer.
+`tenantScope` receipt from the checker for the requested dialect:
+`sql_parser_mysql` for `mysql`, otherwise a PostgreSQL checker. Without one, the
+tool returns an error and no answer.
 It removes `confirmedBy`, `confirmedAt` and `promotionRecordDigest` from
 `confirmedSemantics`. A `rejected` result returns only its status, without SQL
 or error text. An unrecognized status returns `unsupported`, and a failed
 request returns no upstream detail. If the result is `abstained` with
 `code: tenant_scope_unproven`, present no answer.
+
+### Run Kai behind your VPC
+
+To keep a PostgreSQL, MySQL or MariaDB database private, register it as a manual
+source. Run `kai schema export` inside your VPC with `--dialect postgres`,
+`--dialect mysql` or `--dialect mariadb`, then set the tenant policy. Neither
+Kaizen nor this server connects to the database, so send `"mode":"sql-only"` or
+`"explain"`. Use `"dialect":"mysql"` for both MySQL and MariaDB.
+
+```json
+{"name":"akuma.query_interactive","arguments":{"dialect":"mysql","prompt":"How many orders did we receive this week?","mode":"sql-only"}}
+```
+
+To run the SQL inside your network, use an SDK's verified runner:
+`executeVerified` in TypeScript, `execute_verified` in Python or
+`ExecuteVerified` in Go. Each runner requires the complete verified interactive
+response, including its `tenantScope` receipt, not the SQL alone. See the SDK
+examples for [TypeScript](https://github.com/kaizen-ai-systems/sdk-typescript#run-kai-behind-your-vpc),
+[Python](https://github.com/kaizen-ai-systems/sdk-python#run-kai-behind-your-vpc)
+and [Go](https://github.com/kaizen-ai-systems/sdk-go#run-kai-behind-your-vpc).
 
 ## Unanswered questions
 

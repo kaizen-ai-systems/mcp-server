@@ -55,8 +55,10 @@ func TestTenantTokenTools(t *testing.T) {
 		t.Fatalf("unexpected tenant tools: %+v", tools)
 	}
 	props := tools[0].InputSchema["properties"].(map[string]any)
-	if props["sourceId"] != nil || props["guardrails"] != nil || props["maxRows"] != nil || props["prompt"] == nil || props["clarificationToken"] == nil {
-		t.Fatalf("unexpected tenant properties: %v", props)
+	if props["sourceId"] != nil || props["guardrails"] != nil || props["maxRows"] != nil || props["prompt"] == nil || props["clarificationToken"] == nil ||
+		fmt.Sprint(props["dialect"].(map[string]any)["enum"]) != "[postgres mysql]" ||
+		strings.Count(fmt.Sprint(tools[0].InputSchema["anyOf"]), "dialect") != 2 {
+		t.Fatalf("unexpected tenant properties: %v", tools[0].InputSchema)
 	}
 	for _, tool := range append(toolDefinitions(), toolDefinition{Name: "unknown.private.tool"}) {
 		if tool.Name == "akuma.query_interactive" {
@@ -78,8 +80,18 @@ func TestTenantTokenTools(t *testing.T) {
 			t.Fatalf("tenant override %s: %v %v, requests %d", override, result, rpcErr, len(tr.requests))
 		}
 	}
-	for _, args := range []string{`{"dialect":"postgres","prompt":"count sales"}`,
-		`{"clarificationToken":"issued","optionId":"all","idempotencyKey":"retry"}`} {
+	// Without a known dialect, the receipt's checker could not be checked.
+	for _, dialect := range []string{``, `"dialect":"",`, `"dialect":" ",`, `"dialect":null,`, `"dialect":1,`, `"dialect":"snowflake",`,
+		`"dialect":"mariadb",`, `"dialect":"PostgreSQL",`} {
+		for _, args := range []string{`"prompt":"count sales"`, `"clarificationToken":"issued","optionId":"all","idempotencyKey":"retry"`} {
+			result, rpcErr := s.handleToolCall(json.RawMessage(`{"name":"akuma.query_interactive","arguments":{` + dialect + args + `}}`))
+			if rpcErr != nil || result.(map[string]any)["isError"] != true || !strings.Contains(fmt.Sprint(result), "dialect must be postgres or mysql") || len(tr.requests) != 0 {
+				t.Fatalf("dialect %s: %v %v, requests %d", dialect, result, rpcErr, len(tr.requests))
+			}
+		}
+	}
+	for _, args := range []string{`{"dialect":" Postgres ","prompt":"count sales"}`,
+		`{"dialect":"POSTGRES","clarificationToken":"issued","optionId":"all","idempotencyKey":"retry"}`} {
 		result, rpcErr := s.handleToolCall(json.RawMessage(`{"name":"akuma.query_interactive","arguments":` + args + `}`))
 		if rpcErr != nil || result == nil || result.(map[string]any)["isError"] == true {
 			t.Fatalf("interactive: %v %v", result, rpcErr)
@@ -89,6 +101,10 @@ func TestTenantTokenTools(t *testing.T) {
 		t.Fatalf("unexpected interactive requests: %v", tr.requests)
 	}
 	for _, req := range tr.requests {
+		body, err := io.ReadAll(req.Body)
+		if err != nil || !strings.Contains(string(body), `"dialect":"postgres"`) {
+			t.Fatalf("dialect not sent as the API spells it: %s, %v", body, err)
+		}
 		if req.Method != "POST" || req.URL.Path != "/v1/akuma/queries/interactive" || req.Header.Get("Authorization") != "Bearer "+token {
 			t.Fatal("wrong tenant request")
 		}
@@ -113,6 +129,9 @@ func TestTenantInteractiveResponse(t *testing.T) {
 	const rlsReceipt = `{"verified":true,"mode":"column_ast_and_rls","rlsArmed":true,"checker":"sql_parser_pg+db_txn",
 		"scopedTables":1,"sharedReferenceTables":0}`
 	withRLS := strings.Replace(verified, tenantReceipt, rlsReceipt, 1)
+	withMySQL := strings.Replace(verified, "sql_parser_pg", "sql_parser_mysql", 1)
+	const mysqlArgs = `{"dialect":"mysql","prompt":"orders?"}`
+	const consumeArgs = `{"clarificationToken":"issued","optionId":"all","idempotencyKey":"retry","dialect":`
 	invalid := func(field, replacement string) string {
 		return strings.Replace(completed, field, replacement, 1) + private + `}`
 	}
@@ -144,15 +163,38 @@ func TestTenantInteractiveResponse(t *testing.T) {
 		{"future", `{"status":"private future",` + rejected + `}`, 200, true, "unsupported"},
 		{"abstained", `{"status":"abstained","code":"tenant_scope_unproven","explanation":"private",` + private + `}`, 200, false, "abstained"},
 		{"upstream error", `{"error":"private error",` + private + `}`, 403, true, ""},
+		{"MySQL", withMySQL, 200, false, "completed"},
+		{"MySQL schema", strings.Replace(withMySQL, "column_ast", "schema_per_tenant", 1), 200, false, "completed"},
+		{"MySQL consume", withMySQL, 200, false, "completed"},
+		{"PostgreSQL consume", verified, 200, false, "completed"},
+		{"MySQL receipt for PostgreSQL consume", withMySQL, 200, true, ""},
+		{"PostgreSQL receipt for MySQL consume", verified, 200, true, ""},
+		{"MySQL receipt for PostgreSQL", withMySQL, 200, true, ""},
+		{"PostgreSQL receipt for MySQL", verified, 200, true, ""},
+		{"PostgreSQL RLS receipt for MySQL", withRLS, 200, true, ""},
+		{"MySQL with RLS flag", strings.Replace(withMySQL, `"rlsArmed":false`, `"rlsArmed":true`, 1), 200, true, ""},
+		{"MySQL with RLS mode", strings.Replace(withRLS, "sql_parser_pg+db_txn", "sql_parser_mysql", 1), 200, true, ""},
+		{"MySQL with reserved checker", strings.Replace(withMySQL, "sql_parser_mysql", "sql_parser_mysql+db_txn", 1), 200, true, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			args := `{"dialect":"postgres","prompt":"orders?"}`
+			name, consume := strings.CutSuffix(tc.name, " consume")
+			mysql := strings.HasPrefix(name, "MySQL") && !strings.HasSuffix(name, "PostgreSQL") || strings.HasSuffix(name, "for MySQL")
+			switch {
+			case consume && mysql:
+				args = consumeArgs + `"MySQL"}`
+			case consume:
+				args = consumeArgs + `"postgres"}`
+			case mysql:
+				args = mysqlArgs
+			}
 			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(tc.httpStatus)
 				_, _ = io.WriteString(w, tc.body)
 			}))
 			defer api.Close()
 			s := &Server{client: &kaizenAPIClient{baseURL: api.URL, apiKey: "kzt_v1.test.signature", httpClient: api.Client()}}
-			result, rpcErr := s.handleToolCall(json.RawMessage(`{"name":"akuma.query_interactive","arguments":{"dialect":"postgres","prompt":"orders?"}}`))
+			result, rpcErr := s.handleToolCall(json.RawMessage(`{"name":"akuma.query_interactive","arguments":` + args + `}`))
 			if rpcErr != nil {
 				t.Fatal(rpcErr)
 			}

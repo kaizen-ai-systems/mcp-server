@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -39,12 +40,17 @@ func (s *Server) tools() []toolDefinition {
 	}
 	for _, tool := range tools {
 		if tool.Name == interactiveTool {
-			tool.Description = "Ask a question about your organization's data. Supply dialect postgres and a prompt. The server fixes the source and enforces tenant isolation. If the server abstains, present no answer."
+			tool.Description = "Ask a question about your organization's data. Supply a prompt and the dialect of your data source: postgres, or mysql for MySQL and MariaDB. The server fixes the source and enforces tenant isolation. If the server abstains, present no answer."
 			props := tool.InputSchema["properties"].(map[string]interface{})
 			delete(props, "sourceId")
 			delete(props, "guardrails")
 			delete(props, "maxRows")
-			props["dialect"] = map[string]interface{}{"type": "string", "enum": []string{"postgres"}}
+			props["dialect"] = map[string]interface{}{"type": "string", "enum": []string{"postgres", "mysql"}}
+			for _, shape := range tool.InputSchema["anyOf"].([]map[string]interface{}) {
+				if required := shape["required"].([]string); !slices.Contains(required, "dialect") {
+					shape["required"] = append(required, "dialect")
+				}
+			}
 			return []toolDefinition{tool}
 		}
 	}
@@ -307,6 +313,17 @@ func (s *Server) callAkumaQueryInteractive(ctx context.Context, args map[string]
 	idempotencyKey, _ := args["idempotencyKey"].(string)
 	consume := strings.TrimSpace(clarificationToken) != ""
 
+	// The dialect selects the checker the receipt must name, so a tenant call
+	// always states it, consumes included. The API matches it to the source.
+	dialect, _ := args["dialect"].(string)
+	if s.tenantOnly() {
+		dialect = strings.ToLower(strings.TrimSpace(dialect))
+		if dialect != "postgres" && dialect != "mysql" {
+			return nil, errors.New("dialect must be postgres or mysql")
+		}
+		args["dialect"] = dialect
+	}
+
 	var (
 		payload map[string]interface{}
 		headers map[string]string
@@ -325,6 +342,9 @@ func (s *Server) callAkumaQueryInteractive(ctx context.Context, args map[string]
 		payload = map[string]interface{}{
 			"clarificationToken": clarificationToken,
 			"optionId":           optionID,
+		}
+		if s.tenantOnly() {
+			payload["dialect"] = dialect
 		}
 		headers = map[string]string{"Idempotency-Key": idempotencyKey}
 	} else {
@@ -363,7 +383,7 @@ func (s *Server) callAkumaQueryInteractive(ctx context.Context, args map[string]
 		if err != nil {
 			return nil, errors.New("tenant query failed")
 		}
-		return tenantInteractiveResponse(data)
+		return tenantInteractiveResponse(data, dialect)
 	}
 	if err != nil {
 		return nil, err
@@ -378,13 +398,13 @@ func (s *Server) callAkumaQueryInteractive(ctx context.Context, args map[string]
 }
 
 // Filter once, before handleToolCall builds both text and structuredContent.
-func tenantInteractiveResponse(data map[string]any) (map[string]any, error) {
+func tenantInteractiveResponse(data map[string]any, dialect string) (map[string]any, error) {
 	status, _ := data["status"].(string)
 	switch status {
 	case "completed":
 		scope, _ := data["tenantScope"].(map[string]any)
 		code, hasCode := data["code"]
-		if (hasCode && code != "") || !validTenantScope(scope) {
+		if (hasCode && code != "") || !validTenantScope(scope, dialect) {
 			return nil, errors.New("tenant scope could not be verified")
 		}
 		// Validate the full claims before removing owner-only fields.
@@ -418,13 +438,18 @@ func tenantInteractiveResponse(data map[string]any) (map[string]any, error) {
 	}
 }
 
-func validTenantScope(scope map[string]any) bool {
+// validTenantScope checks a receipt against the requested dialect.
+func validTenantScope(scope map[string]any, dialect string) bool {
 	if scope["verified"] != true || !validTableCount(scope["scopedTables"]) || !validTableCount(scope["sharedReferenceTables"]) {
+		return false
+	}
+	mysql := scope["checker"] == "sql_parser_mysql"
+	if mysql != (dialect == "mysql") {
 		return false
 	}
 	switch scope["mode"] {
 	case "column_ast", "schema_per_tenant":
-		return scope["rlsArmed"] == false && scope["checker"] == "sql_parser_pg"
+		return scope["rlsArmed"] == false && (mysql || scope["checker"] == "sql_parser_pg")
 	case "column_ast_and_rls":
 		return scope["rlsArmed"] == true && scope["checker"] == "sql_parser_pg+db_txn"
 	default:

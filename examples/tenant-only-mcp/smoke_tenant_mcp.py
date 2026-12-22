@@ -45,8 +45,8 @@ tools = listing["result"]["tools"]
 if [tool["name"] for tool in tools] != ["akuma.query_interactive"]:
     raise SystemExit("Unexpected tenant tool list.")
 properties = tools[0]["inputSchema"]["properties"]
-if properties["dialect"]["enum"] != ["postgres"]:
-    raise SystemExit("Expected PostgreSQL only.")
+if properties["dialect"]["enum"] != ["postgres", "mysql"]:
+    raise SystemExit("Expected PostgreSQL and MySQL only.")
 if blocked.get("error", {}).get("code") != -32602:
     raise SystemExit("Expected enzan.summary to be refused with -32602.")
-print("PASS: only akuma.query_interactive (postgres), enzan.summary refused (-32602)")
+print("PASS: only akuma.query_interactive (postgres, mysql), enzan.summary refused (-32602)")

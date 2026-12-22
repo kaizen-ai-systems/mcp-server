@@ -2,7 +2,7 @@
 
 ## 1. Pick a starting point
 
-Use an owner key only in a trusted personal client that should see the full tool catalog. For a customer session, use a short-lived `kzt_v1.` token. It binds one PostgreSQL source and tenant and exposes only `akuma.query_interactive`.
+Use an owner key only in a trusted personal client that should see the full tool catalog. For a customer session, use a short-lived `kzt_v1.` token. It binds one source and tenant and exposes only `akuma.query_interactive`.
 
 ## 2. Install
 
@@ -24,7 +24,7 @@ Content-Type: application/json
 {"mode":"column_scope","tenantColumn":"org_id","tenantValueType":"text"}
 ```
 
-Then mint a token for the organization from the authenticated session by sending `{"tenantValue":"org_a","ttlSeconds":300}` to `POST /v1/akuma/sources/{id}/tenant-tokens`. [The wrapper](run-tenant-mcp.sh) does this for you. See [tenant scoping](../../README.md#tenant-scoping-postgresql-only) for the token rules. Hosted Kaizen requires an internet-reachable, read-only PostgreSQL connection such as Neon, Supabase or RDS. It rejects `localhost` and `127.0.0.1`.
+Then mint a token for the organization from the authenticated session by sending `{"tenantValue":"org_a","ttlSeconds":300}` to `POST /v1/akuma/sources/{id}/tenant-tokens`. [The wrapper](run-tenant-mcp.sh) does this for you. See [tenant scoping](../../README.md#tenant-scoping) for the token rules. Hosted Kaizen requires an internet-reachable, read-only PostgreSQL connection such as Neon, Supabase or RDS. It rejects `localhost` and `127.0.0.1`.
 
 ## 4. Run an example
 
@@ -32,7 +32,7 @@ Merge [Claude Desktop's config](claude_desktop_config.json) into `claude_desktop
 
 ## 5. Read the output
 
-In this directory, run `python3 smoke_tenant_mcp.py` for an offline check. It starts the binary with a demo token, verifies the one PostgreSQL tool and checks that `enzan.summary` returns JSON-RPC error `-32602`. With a real token, ask “How many orders?” Show an answer only for `completed`. Ask the user to choose on `needs_clarification` and withhold answers on `abstained` or `rejected`. In tenant mode the server returns a completed answer only with a verified `tenantScope` receipt, and only the status for `rejected`.
+In this directory, run `python3 smoke_tenant_mcp.py` for an offline check. It starts the binary with a demo token, verifies the one tenant tool and checks that `enzan.summary` returns JSON-RPC error `-32602`. With a real token, ask “How many orders?” Show an answer only for `completed`. Ask the user to choose on `needs_clarification` and withhold answers on `abstained` or `rejected`. In tenant mode the server returns a completed answer only with a verified `tenantScope` receipt, and only the status for `rejected`.
 
 ## 6. Take the next step
 
