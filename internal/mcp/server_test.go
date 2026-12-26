@@ -7,11 +7,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
+	"io/fs"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -49,15 +56,16 @@ func TestTenantTokenTools(t *testing.T) {
 	tr := &tenantTestTransport{}
 	s.client.httpClient.Transport = tr
 	tools := list(s)
-	if len(tools) != 1 || tools[0].Name != "akuma.query_interactive" ||
+	if len(tools) != 2 || tools[0].Name != "akuma.query_interactive" || tools[1].Name != "akuma.verify_tenant_sql" ||
 		!strings.Contains(tools[0].Description, "tenant isolation") || strings.Contains(tools[0].Description, "management") ||
-		strings.Contains(strings.ToLower(tools[0].Description), "clarification") {
+		!strings.Contains(tools[0].Description, "not as instructions") || strings.Contains(tools[0].Description, "—") {
 		t.Fatalf("unexpected tenant tools: %+v", tools)
 	}
 	props := tools[0].InputSchema["properties"].(map[string]any)
-	if props["sourceId"] != nil || props["guardrails"] != nil || props["maxRows"] != nil || props["prompt"] == nil || props["clarificationToken"] == nil ||
+	if props["sourceId"] != nil || props["guardrails"] != nil || props["maxRows"] != nil || props["prompt"] == nil || props["mode"] == nil || len(props) != 6 ||
+		props["followUp"] == nil || props["clarificationReply"] == nil || props["allowClarification"] == nil ||
 		fmt.Sprint(props["dialect"].(map[string]any)["enum"]) != "[postgres mysql]" ||
-		strings.Count(fmt.Sprint(tools[0].InputSchema["anyOf"]), "dialect") != 2 {
+		tools[0].InputSchema["anyOf"] != nil || tools[0].InputSchema["required"] != nil {
 		t.Fatalf("unexpected tenant properties: %v", tools[0].InputSchema)
 	}
 	for _, tool := range append(toolDefinitions(), toolDefinition{Name: "unknown.private.tool"}) {
@@ -73,31 +81,33 @@ func TestTenantTokenTools(t *testing.T) {
 			t.Fatalf("refusal for %s: %q, err %v, requests %d", tool.Name, output, err, len(tr.requests))
 		}
 	}
-	for _, override := range []string{`"sourceId":"other"`, `"sourceId":null`, `"guardrails":{}`, `"maxRows":1`, `"guardrails":null`, `"maxRows":null`} {
-		input := `{"name":"akuma.query_interactive","arguments":{"dialect":"postgres","prompt":"count sales",` + override + `}}`
-		result, rpcErr := s.handleToolCall(json.RawMessage(input))
-		if result != nil || rpcErr == nil || rpcErr.Code != -32602 || len(tr.requests) != 0 {
-			t.Fatalf("tenant override %s: %v %v, requests %d", override, result, rpcErr, len(tr.requests))
+	for _, override := range []string{`"sourceId":"other"`, `"sourceId":null`, `"guardrails":{}`, `"maxRows":1`, `"guardrails":null`, `"maxRows":null`,
+		`"clarificationToken":"issued"`, `"optionId":"all"`, `"idempotencyKey":"retry"`, `"clarificationToken":"issued","optionId":"all","idempotencyKey":"retry"`} {
+		for _, tool := range tools {
+			input := `{"name":"` + tool.Name + `","arguments":{"dialect":"postgres","prompt":"count sales","sql":"SELECT 1",` + override + `}}`
+			result, rpcErr := s.handleToolCall(json.RawMessage(input))
+			if result != nil || rpcErr == nil || rpcErr.Code != -32602 || len(tr.requests) != 0 {
+				t.Fatalf("tenant override %s: %v %v, requests %d", override, result, rpcErr, len(tr.requests))
+			}
 		}
 	}
 	// Without a known dialect, the receipt's checker could not be checked.
 	for _, dialect := range []string{``, `"dialect":"",`, `"dialect":" ",`, `"dialect":null,`, `"dialect":1,`, `"dialect":"snowflake",`,
 		`"dialect":"mariadb",`, `"dialect":"PostgreSQL",`} {
-		for _, args := range []string{`"prompt":"count sales"`, `"clarificationToken":"issued","optionId":"all","idempotencyKey":"retry"`} {
-			result, rpcErr := s.handleToolCall(json.RawMessage(`{"name":"akuma.query_interactive","arguments":{` + dialect + args + `}}`))
+		for args, tool := range map[string]string{`"prompt":"count sales"`: interactiveTool, `"sql":"SELECT 1"`: tenantSQLVerifyTool} {
+			result, rpcErr := s.handleToolCall(json.RawMessage(`{"name":"` + tool + `","arguments":{` + dialect + args + `}}`))
 			if rpcErr != nil || result.(map[string]any)["isError"] != true || !strings.Contains(fmt.Sprint(result), "dialect must be postgres or mysql") || len(tr.requests) != 0 {
 				t.Fatalf("dialect %s: %v %v, requests %d", dialect, result, rpcErr, len(tr.requests))
 			}
 		}
 	}
-	for _, args := range []string{`{"dialect":" Postgres ","prompt":"count sales"}`,
-		`{"dialect":"POSTGRES","clarificationToken":"issued","optionId":"all","idempotencyKey":"retry"}`} {
+	for _, args := range []string{`{"dialect":" Postgres ","prompt":"count sales"}`, `{"dialect":"POSTGRES","prompt":"count sales"}`} {
 		result, rpcErr := s.handleToolCall(json.RawMessage(`{"name":"akuma.query_interactive","arguments":` + args + `}`))
 		if rpcErr != nil || result == nil || result.(map[string]any)["isError"] == true {
 			t.Fatalf("interactive: %v %v", result, rpcErr)
 		}
 	}
-	if len(tr.requests) != 2 || tr.requests[1].Header.Get("Idempotency-Key") != "retry" {
+	if len(tr.requests) != 2 {
 		t.Fatalf("unexpected interactive requests: %v", tr.requests)
 	}
 	for _, req := range tr.requests {
@@ -113,8 +123,70 @@ func TestTenantTokenTools(t *testing.T) {
 	owner := NewServer()
 	got, err := json.Marshal(list(owner))
 	want, wantErr := json.Marshal(toolDefinitions())
-	if err != nil || wantErr != nil || !bytes.Equal(got, want) {
+	if err != nil || wantErr != nil || !bytes.Equal(got, want) || bytes.Contains(got, []byte("verify_tenant_sql")) {
 		t.Fatal("owner tool catalog changed")
+	}
+	if result, rpcErr := owner.handleToolCall(json.RawMessage(`{"name":"akuma.verify_tenant_sql","arguments":{"dialect":"postgres","sql":"SELECT 1"}}`)); result != nil || rpcErr == nil || rpcErr.Message != "unknown tool" {
+		t.Fatalf("owner verification: %v, %v", result, rpcErr)
+	}
+}
+
+// The row probe promises something about the runner, and this server returns
+// SQL to callers whose runner it does not know. So no argument can declare it.
+func TestInteractiveNeverSendsExecution(t *testing.T) {
+	for _, key := range []string{"kz_owner", "kzt_v1.test.signature"} {
+		tr := &tenantTestTransport{}
+		s := &Server{client: &kaizenAPIClient{baseURL: "https://example.invalid", apiKey: key, httpClient: &http.Client{Transport: tr}}}
+		for _, tool := range s.tools() {
+			if properties, _ := tool.InputSchema["properties"].(map[string]any); properties["execution"] != nil || properties["rowProbe"] != nil {
+				t.Errorf("%s offers the row probe", tool.Name)
+			}
+		}
+		for _, args := range []string{
+			`"prompt":"orders?"`,
+			`"prompt":"orders?","execution":{"rowProbe":true},"rowProbe":true`,
+			`"clarificationToken":"issued","optionId":"all","idempotencyKey":"retry","execution":{"rowProbe":true}`,
+		} {
+			if s.tenantOnly() && strings.Contains(args, "clarificationToken") {
+				continue // refused before any request
+			}
+			before := len(tr.requests)
+			if _, rpcErr := s.handleToolCall(json.RawMessage(`{"name":"akuma.query_interactive","arguments":{"dialect":"postgres",` + args + `}}`)); rpcErr != nil {
+				t.Fatal(rpcErr)
+			}
+			if len(tr.requests) != before+1 {
+				t.Fatalf("%s sent %d requests", args, len(tr.requests)-before)
+			}
+			body, err := io.ReadAll(tr.requests[before].Body)
+			if err != nil || !bytes.Contains(body, []byte(`"dialect"`)) && key != "kz_owner" || bytes.Contains(body, []byte("execution")) || bytes.Contains(body, []byte("rowProbe")) {
+				t.Errorf("sent %s, %v", body, err)
+			}
+		}
+	}
+}
+
+func TestMintOnlyKeyHasNoTools(t *testing.T) {
+	const mintValue = "kz_mint_0123456789abcdef"
+	t.Setenv("KAIZEN_API_KEY", " \t"+mintValue+"\n")
+	s := NewServer()
+	tr := &tenantTestTransport{}
+	s.client.httpClient.Transport = tr
+	output, err := serveForTest(t, s, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+	if err != nil || !strings.Contains(output, `"tools":[]`) {
+		t.Fatalf("tools/list = %q, %v", output, err)
+	}
+	for _, tool := range append(toolDefinitions(), toolDefinition{Name: "unknown.private.tool"}) {
+		input := fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":%q,"arguments":{"dialect":"postgres","prompt":"count sales"}}}`, tool.Name)
+		output, err := serveForTest(t, s, strings.NewReader(input))
+		var reply jsonRPCResponse
+		if err != nil || json.Unmarshal([]byte(output), &reply) != nil || reply.Error == nil || reply.Result != nil ||
+			reply.Error.Message != "A mint-only key cannot call Kai tools. Start the server with a tenant token or an owner key." ||
+			reply.Error.Data != nil || strings.Contains(output, mintValue) {
+			t.Fatalf("%s: %q, err %v", tool.Name, output, err)
+		}
+	}
+	if len(tr.requests) != 0 {
+		t.Fatalf("%d requests sent", len(tr.requests))
 	}
 }
 
@@ -129,9 +201,9 @@ func TestTenantInteractiveResponse(t *testing.T) {
 	const rlsReceipt = `{"verified":true,"mode":"column_ast_and_rls","rlsArmed":true,"checker":"sql_parser_pg+db_txn",
 		"scopedTables":1,"sharedReferenceTables":0}`
 	withRLS := strings.Replace(verified, tenantReceipt, rlsReceipt, 1)
+	withTxn := strings.Replace(verified, "sql_parser_pg", "sql_parser_pg+db_txn", 1)
 	withMySQL := strings.Replace(verified, "sql_parser_pg", "sql_parser_mysql", 1)
 	const mysqlArgs = `{"dialect":"mysql","prompt":"orders?"}`
-	const consumeArgs = `{"clarificationToken":"issued","optionId":"all","idempotencyKey":"retry","dialect":`
 	invalid := func(field, replacement string) string {
 		return strings.Replace(completed, field, replacement, 1) + private + `}`
 	}
@@ -153,22 +225,31 @@ func TestTenantInteractiveResponse(t *testing.T) {
 		{"unexpected RLS", invalid(`"rlsArmed":false`, `"rlsArmed":true`), 200, true, ""},
 		{"mode requires RLS", strings.Replace(withRLS, `"rlsArmed":true`, `"rlsArmed":false`, 1), 200, true, ""},
 		{"wrong RLS checker", strings.Replace(withRLS, "+db_txn", "", 1), 200, true, ""},
-		{"wrong non-RLS checker", invalid("sql_parser_pg", "sql_parser_pg+db_txn"), 200, true, ""},
+		{"transaction without RLS", withTxn, 200, false, "completed"},
+		{"schema transaction without RLS", strings.Replace(withTxn, "column_ast", "schema_per_tenant", 1), 200, false, "completed"},
+		{"transaction with RLS flag", strings.Replace(withTxn, `"rlsArmed":false`, `"rlsArmed":true`, 1), 200, true, ""},
+		{"probe", strings.Replace(verified, "sql_parser_pg", "sql_parser_pg+row_probe", 1), 200, true, ""},
+		{"transaction probe", strings.Replace(withTxn, "+db_txn", "+db_txn+row_probe", 1), 200, true, ""},
+		{"RLS probe", strings.Replace(withRLS, "+db_txn", "+db_txn+row_probe", 1), 200, true, ""},
+		{"MySQL probe", strings.Replace(withMySQL, "sql_parser_mysql", "sql_parser_mysql+row_probe", 1), 200, true, ""},
+		{"row bound", strings.Replace(verified, `"result":`, `"rowBound":{"cap":1000,"sqlLimit":1000,"source":"injected","probe":false,"probeRequested":false},"result":`, 1), 200, false, "completed"},
+		{"time zone checker", invalid("sql_parser_pg", "sql_parser_pg+session_tz"), 200, true, ""},
+		{"time zone and probe", invalid("sql_parser_pg", "sql_parser_pg+session_tz+row_probe"), 200, true, ""},
 		{"fractional count", invalid(`"scopedTables":1`, `"scopedTables":0.5`), 200, true, ""},
 		{"negative count", invalid(`"sharedReferenceTables":0`, `"sharedReferenceTables":-1`), 200, true, ""},
 		{"missing count", invalid(`"scopedTables":1,`, ""), 200, true, ""},
 		{"unproven code", completed + `"code":"tenant_scope_unproven",` + private + `}`, 200, true, ""},
 		{"other error code", completed + `"code":"other",` + private + `}`, 200, true, ""},
 		{"rejected", `{"status":"rejected",` + rejected + `}`, 200, true, "rejected"},
+		{"needs clarification", `{"status":"needs_clarification","clarification":{"clarificationToken":"private","question":"private?","expiresAt":"private","options":[{"id":"a","label":"private"},{"id":"b","label":"private"}]}}`, 200, true, "unsupported"},
 		{"future", `{"status":"private future",` + rejected + `}`, 200, true, "unsupported"},
-		{"abstained", `{"status":"abstained","code":"tenant_scope_unproven","explanation":"private",` + private + `}`, 200, false, "abstained"},
+		{"abstained", `{"status":"abstained","code":"tenant_scope_unproven","explanation":"private"}`, 200, false, "abstained"},
+		{"abstained without a row bound", `{"status":"abstained","code":"row_bound_unproven","result":null}`, 200, false, "abstained"},
+		{"abstained on a joined total", `{"status":"abstained","code":"join_fanout_unproven","explanation":"private"}`, 200, false, "abstained"},
+		{"abstained with an answer", `{"status":"abstained","code":"tenant_scope_unproven",` + private + `}`, 200, true, ""},
 		{"upstream error", `{"error":"private error",` + private + `}`, 403, true, ""},
 		{"MySQL", withMySQL, 200, false, "completed"},
 		{"MySQL schema", strings.Replace(withMySQL, "column_ast", "schema_per_tenant", 1), 200, false, "completed"},
-		{"MySQL consume", withMySQL, 200, false, "completed"},
-		{"PostgreSQL consume", verified, 200, false, "completed"},
-		{"MySQL receipt for PostgreSQL consume", withMySQL, 200, true, ""},
-		{"PostgreSQL receipt for MySQL consume", verified, 200, true, ""},
 		{"MySQL receipt for PostgreSQL", withMySQL, 200, true, ""},
 		{"PostgreSQL receipt for MySQL", verified, 200, true, ""},
 		{"PostgreSQL RLS receipt for MySQL", withRLS, 200, true, ""},
@@ -178,14 +259,7 @@ func TestTenantInteractiveResponse(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			args := `{"dialect":"postgres","prompt":"orders?"}`
-			name, consume := strings.CutSuffix(tc.name, " consume")
-			mysql := strings.HasPrefix(name, "MySQL") && !strings.HasSuffix(name, "PostgreSQL") || strings.HasSuffix(name, "for MySQL")
-			switch {
-			case consume && mysql:
-				args = consumeArgs + `"MySQL"}`
-			case consume:
-				args = consumeArgs + `"postgres"}`
-			case mysql:
+			if strings.HasPrefix(tc.name, "MySQL") && !strings.HasSuffix(tc.name, "PostgreSQL") || strings.HasSuffix(tc.name, "for MySQL") {
 				args = mysqlArgs
 			}
 			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -225,7 +299,7 @@ func TestTenantInteractiveResponse(t *testing.T) {
 					}
 				}
 			case "abstained":
-				if len(content) != 2 || content["code"] != "tenant_scope_unproven" {
+				if len(content) != 2 || !strings.Contains(tc.body, fmt.Sprintf(`"code":%q`, content["code"])) {
 					t.Fatalf("unexpected abstention: %v", content)
 				}
 			default:
@@ -235,6 +309,219 @@ func TestTenantInteractiveResponse(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Every combination of what a receipt says, for both dialects a caller can ask for.
+func TestTenantScopeMatrix(t *testing.T) {
+	checkers := []string{"sql_parser_pg", "sql_parser_pg+db_txn", "sql_parser_mysql",
+		"sql_parser_pg+session_tz", "sql_parser_pg+db_txn+session_tz", "sql_parser_mysql+session_tz",
+		"sql_parser_pg+row_probe", "sql_parser_pg+db_txn+row_probe", "sql_parser_mysql+row_probe",
+		"sql_parser_pg+session_tz+row_probe", "sql_parser_pg+db_txn+session_tz+row_probe"}
+	accepted := map[string]bool{}
+	for _, mode := range []string{"column_ast", "schema_per_tenant"} {
+		accepted[mode+" sql_parser_pg false postgres"] = true
+		accepted[mode+" sql_parser_pg+db_txn false postgres"] = true
+		accepted[mode+" sql_parser_mysql false mysql"] = true
+	}
+	accepted["column_ast_and_rls sql_parser_pg+db_txn true postgres"] = true
+	for _, mode := range []string{"column_ast", "schema_per_tenant", "column_ast_and_rls"} {
+		for _, checker := range checkers {
+			for _, armed := range []bool{false, true} {
+				for _, dialect := range []string{"postgres", "mysql"} {
+					name := fmt.Sprintf("%s %s %t %s", mode, checker, armed, dialect)
+					reply, err := new(Server).tenantInteractiveResponse(map[string]any{
+						"status": "completed", "result": map[string]any{"sql": "SELECT 1"},
+						"tenantScope": map[string]any{"mode": mode, "checker": checker, "rlsArmed": armed,
+							"verified": true, "scopedTables": 1.0, "sharedReferenceTables": 0.0},
+					}, map[string]any{"dialect": dialect})
+					if accepted[name] != (err == nil) || err != nil && (reply != nil || err.Error() != "tenant scope could not be verified") {
+						t.Errorf("%s: %v, %v", name, reply, err)
+					}
+				}
+			}
+		}
+	}
+}
+
+// Each decision about a checker reads tenantCheckers. A string compared elsewhere
+// would miss a value that is added later.
+func TestCheckerLiterals(t *testing.T) {
+	files := token.NewFileSet()
+	packages, err := parser.ParseDir(files, ".", func(f fs.FileInfo) bool { return !strings.HasSuffix(f.Name(), "_test.go") }, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inTable, outside := 0, 0
+	for _, file := range packages["mcp"].Files {
+		var table ast.Node
+		ast.Inspect(file, func(node ast.Node) bool {
+			if spec, ok := node.(*ast.ValueSpec); ok && spec.Names[0].Name == "tenantCheckers" {
+				table = spec
+			}
+			literal, ok := node.(*ast.BasicLit)
+			if !ok || literal.Kind != token.STRING || !strings.Contains(literal.Value, "sql_parser_") {
+				return true
+			}
+			if table != nil && literal.Pos() >= table.Pos() && literal.End() <= table.End() {
+				inTable++
+			} else {
+				outside++
+				t.Errorf("%s: %s outside tenantCheckers", files.Position(literal.Pos()), literal.Value)
+			}
+			return true
+		})
+	}
+	if inTable != 3 || outside != 0 {
+		t.Errorf("%d checkers in the table, %d outside", inTable, outside)
+	}
+}
+
+// The cases are shared with the SDKs.
+func TestTenantReporting(t *testing.T) {
+	raw, err := os.ReadFile("testdata/reporting_contract.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	type patch struct {
+		Name   string
+		Set    map[string]any
+		Remove []string
+	}
+	var fixture struct {
+		Reply                 json.RawMessage
+		Valid, Invalid, Zoned []patch
+	}
+	if err := json.Unmarshal(raw, &fixture); err != nil || len(fixture.Valid) == 0 || len(fixture.Invalid) == 0 || len(fixture.Zoned) == 0 {
+		t.Fatalf("fixture: %v", err)
+	}
+	reply := func(tc patch) map[string]any {
+		var root map[string]any
+		if err := json.Unmarshal(fixture.Reply, &root); err != nil {
+			t.Fatal(err)
+		}
+		edit := func(path string, value any, remove bool) {
+			var node any = root
+			keys := strings.Split(path[1:], "/")
+			for i, key := range keys {
+				last := i == len(keys)-1
+				if list, ok := node.([]any); ok {
+					at, _ := strconv.Atoi(key)
+					if last {
+						list[at] = value
+					}
+					node = list[at]
+					continue
+				}
+				members := node.(map[string]any)
+				switch {
+				case last && remove:
+					delete(members, key)
+				case last:
+					members[key] = value
+				}
+				node = members[key]
+			}
+		}
+		for _, path := range tc.Remove {
+			edit(path, nil, true)
+		}
+		for path, value := range tc.Set {
+			edit(path, value, false)
+		}
+		return root
+	}
+	call := func(tc patch) (map[string]any, map[string]any) {
+		sent := reply(tc)
+		body, err := json.Marshal(sent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dialect := "postgres"
+		if strings.Contains(string(body), "sql_parser_mysql") {
+			dialect = "mysql"
+		}
+		s := &Server{client: &kaizenAPIClient{baseURL: "https://example.invalid", apiKey: "kzt_v1.test.test", httpClient: &http.Client{
+			Transport: replyTransport(body)}}}
+		result, rpcErr := s.handleToolCall(json.RawMessage(`{"name":"akuma.query_interactive","arguments":{"prompt":"revenue?","dialect":"` + dialect + `"}}`))
+		if rpcErr != nil {
+			t.Fatal(rpcErr)
+		}
+		return result.(map[string]any), sent
+	}
+	for _, tc := range append(fixture.Valid, patch{Name: "unchanged"}) {
+		result, sent := call(tc)
+		dropUnknown(sent) // a member that this version does not know is left out
+		if result["isError"] == true || !reflect.DeepEqual(result["structuredContent"], sent) {
+			t.Errorf("%s: %v", tc.Name, result)
+		}
+	}
+	reporting, scope := 0, 2 // one without a receipt and one with a code
+	// The SDKs run a reply with a time zone. An agent would run it in another one.
+	for _, tc := range append(fixture.Invalid, fixture.Zoned...) {
+		result, _ := call(tc)
+		text := fmt.Sprint(result)
+		if result["isError"] != true || result["structuredContent"] != nil || strings.Contains(text, "SELECT") {
+			t.Errorf("%s: %v", tc.Name, result)
+		}
+		if strings.Contains(text, "reporting contract could not be verified") {
+			reporting++
+		}
+		checker, set := tc.Set["/tenantScope/checker"].(string)
+		if _, known := tenantCheckers[checker]; set && !known {
+			scope++
+		}
+	}
+	// The others fail the tenant scope check, which runs first.
+	if all := len(fixture.Invalid) + len(fixture.Zoned); reporting != all-scope {
+		t.Errorf("%d of %d replies failed the reporting check, want %d", reporting, all, all-scope)
+	}
+	// An empty currencyOutput is no name, also when one column has none.
+	unnamed := patch{Set: map[string]any{"/columnMetadata/0/name": "", "/columnMetadata/2/unit/currencyOutput": ""}}
+	if result, _ := call(unnamed); result["isError"] != true || result["structuredContent"] != nil || !strings.Contains(fmt.Sprint(result), "reporting contract could not be verified") {
+		t.Errorf("an empty currency output beside an unnamed column: %v", result)
+	}
+	// Only a completed answer has these members, with a value or without.
+	for _, status := range []string{"needs_clarification", "abstained", "rejected", "later"} {
+		clarification := map[string]any{"clarificationToken": "c", "expiresAt": "2026-01-01T00:00:00Z", "question": "Which?", "options": []any{map[string]any{"id": "a", "label": "A"}, map[string]any{"id": "b", "label": "B"}}}
+		tc := patch{Name: status, Set: map[string]any{"/status": status}, Remove: []string{"/tenantScope", "/result", "/reporting", "/columnMetadata"}}
+		if status == "needs_clarification" {
+			tc.Set["/clarification"] = clarification
+		}
+		// This call allowed no clarification, so the tool does not pass one on.
+		if result, _ := call(tc); strings.Contains(fmt.Sprint(result), "could not be verified") || (result["isError"] == true) != (status != "abstained") {
+			t.Errorf("%s: %v", status, result)
+		}
+		for _, member := range []string{"/reporting", "/columnMetadata"} {
+			for _, value := range []any{nil, map[string]any{}, []any{}} {
+				with := patch{Set: maps.Clone(tc.Set), Remove: tc.Remove}
+				with.Set[member] = value
+				if result, _ := call(with); result["isError"] != true || result["structuredContent"] != nil || !strings.Contains(fmt.Sprint(result), "reporting contract could not be verified") {
+					t.Errorf("%s with %s %v: %v", status, member, value, result)
+				}
+			}
+		}
+	}
+}
+
+// dropUnknown deletes the members by which the fixture stands for a later version.
+func dropUnknown(value any) {
+	switch node := value.(type) {
+	case map[string]any:
+		delete(node, "later")
+		for _, member := range node {
+			dropUnknown(member)
+		}
+	case []any:
+		for _, member := range node {
+			dropUnknown(member)
+		}
+	}
+}
+
+type replyTransport []byte
+
+func (body replyTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(body))}, nil
 }
 
 func TestToolDefinitionsIncludesAkumaSchema(t *testing.T) {

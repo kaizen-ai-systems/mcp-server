@@ -14,6 +14,8 @@ on a trusted backend. The server and examples use the [MIT license](LICENSE).
 ## Available tools
 
 An owner API key exposes the following catalog. A tenant token selects [tenant-only MCP](#tenant-scoping).
+A restricted `mint-only` key (`kz_mint_` prefix) can only mint tenant tokens, so the server
+lists no tools and refuses every call without sending a request.
 
 - `akuma.query`
 - `akuma.query_interactive`
@@ -81,7 +83,7 @@ are lowercased; any entry containing double quotes is entirely byte-exact
 This checks statement names, not privileges, tables behind views/functions, or
 runtime search-path resolution. See the [API documentation](https://www.kaizenaisystems.com/docs) for the full spelling policy.
 
-`completed` envelopes that carry executed SQL also include a `provenance` object: structured, server-derived facts about how the answer was produced — `provenanceFidelity` (`full` when parser-backed extraction succeeded for `postgres`/`mysql`, else `limited`), plus `tables`, `joins`, `filters`, `projections`, `aggregations`, and enumerated `warnings` (categories such as `parser_extraction_failed`). Hosts must not present `limited` provenance as equivalent to `full`.
+`completed` envelopes that carry executed SQL also include a `provenance` object: structured, server-derived facts about how the answer was produced: `provenanceFidelity` (`full` when parser-backed extraction succeeded for `postgres`/`mysql`, else `limited`), plus `tables`, `joins`, `filters`, `projections`, `aggregations`, and enumerated `warnings` (categories such as `parser_extraction_failed`). Hosts must not present `limited` provenance as equivalent to `full`.
 
 `needs_clarification` envelopes carry a `clarification` object instead of `result`. Each clarification includes a server-issued `clarificationToken`, a short `question`, an `expiresAt` timestamp, and a list of `options` (each with `id`, `label`, and optional `description`). This is a normal follow-up result without `isError`: the full envelope appears in both text and `structuredContent` so the host LLM can present the choices and obtain the user's selection.
 
@@ -95,9 +97,11 @@ Non-JSON HTTP error bodies report the HTTP status without including the raw body
 
 ## Tenant scoping
 
-On your backend, use a database-backed owner API key with tenant scoping
-enabled. For a connected source with one schema per tenant, configure the
-policy once. Mint a token for the authenticated organization's schema.
+With tenant scoping enabled, configure the policy once with a database-backed
+owner API key. This example is for a connected source with one schema per
+tenant. On your backend, mint a token for the authenticated organization's
+schema with a restricted `mint-only` key or an owner key. Either one can mint
+for any tenant on your account, so keep it on your server.
 
 ```http
 PUT /v1/akuma/sources/{id}/tenant-policy
@@ -107,34 +111,117 @@ Content-Type: application/json
 {"mode":"schema_per_tenant","tenantSchemaPrefix":"org_"}
 
 POST /v1/akuma/sources/{id}/tenant-tokens
-Authorization: Bearer YOUR_OWNER_API_KEY
+Authorization: Bearer YOUR_MINT_ONLY_API_KEY
 Content-Type: application/json
 
 {"tenantSchema":"org_a","ttlSeconds":3600}
 ```
 
 Set the embedded server's `KAIZEN_API_KEY` to the returned `kzt_v1.` token.
-Keep the owner key on the backend. Tenant-only MCP lists and accepts only
-`akuma.query_interactive`. The token binds the source and tenant. Omit
-`sourceId`, `guardrails` and `maxRows`. A call that supplies one is refused
-with JSON-RPC error `-32602`.
+Never give the server your backend's key. Tenant-only MCP lists and accepts two tools,
+`akuma.query_interactive` and [`akuma.verify_tenant_sql`](#verify-sql). The token
+binds the source and tenant. Omit `sourceId`, `guardrails`, `maxRows`,
+`clarificationToken`, `optionId` and `idempotencyKey`. A call that supplies one is
+refused with JSON-RPC error `-32602`.
 
 ```json
 {"name":"akuma.query_interactive","arguments":{"dialect":"postgres","prompt":"How many orders did we receive this week?","mode":"sql-and-results"}}
 ```
 
-Every tenant call must name its `dialect`, `postgres` or `mysql`, even a
-clarification consume. Any other value is refused before a request is sent.
+Every tenant question must name its `dialect`, `postgres` or `mysql`. Any other
+value is refused before a request is sent.
 
 Tenant-only MCP returns a completed answer only with a verified, value-free
 `tenantScope` receipt from the checker for the requested dialect:
-`sql_parser_mysql` for `mysql`, otherwise a PostgreSQL checker. Without one, the
-tool returns an error and no answer.
+`sql_parser_mysql` for `mysql`, `sql_parser_pg` or `sql_parser_pg+db_txn` for
+`postgres`. Without one, the tool returns an error and no answer. It never asks
+for the row probe and refuses a reply whose checker ends in `+row_probe`.
+When the source has a reporting contract, a completed answer also carries
+`reporting` and `columnMetadata`. The tool checks them too. If they are invalid, it
+returns an error and no answer.
+Use a token without a `timezone`. This server does not support tenant time zones,
+so every query with such a token returns an error.
 It removes `confirmedBy`, `confirmedAt` and `promotionRecordDigest` from
 `confirmedSemantics`. A `rejected` result returns only its status, without SQL
 or error text. An unrecognized status returns `unsupported`, and a failed
-request returns no upstream detail. If the result is `abstained` with
-`code: tenant_scope_unproven`, present no answer.
+request returns no upstream detail. If the result is `abstained`, for example with
+`code: tenant_scope_unproven`, `row_bound_unproven`, `reporting_contract_unproven` or
+`join_fanout_unproven`, present no answer.
+Members of a reply that this version does not know are left out. A reply that
+contradicts itself, has a member of another type, or shows a signed receipt or
+token returns an error in place of the answer.
+
+The hosted API at `api.kaizenaisystems.com` does not support signed receipts,
+follow-ups, tenant clarifications or SQL verification yet. It still answers tenant
+questions, without a signed receipt or a `contextId`. Clarifications with an owner key are
+not affected. Check the [release notes](https://www.kaizenaisystems.com/releases) for
+availability.
+
+A completed answer has a `scopeSummary` that says in words which tables the SQL
+reads and how it is limited. The API can also sign a receipt for the answer. The
+receipt names the owner and the source, so this server keeps it in memory and
+returns a random `contextId` in its place. It keeps the 64 most recently used
+receipts until they expire after 24 hours, and none after a restart.
+
+### Follow-ups
+
+To ask about an earlier answer, send the new question with the `contextId` of
+that answer. The API must have follow-ups enabled.
+
+```json
+{"name":"akuma.query_interactive","arguments":{"dialect":"postgres","prompt":"Now by month","followUp":{"contextId":"ctx_..."}}}
+```
+
+The server sends the earlier question, its SQL and its receipt from memory. It
+never sends result rows. Kai writes and proves a complete new query. When the
+tool returns `the earlier answer can no longer be used`, ask the whole question
+again. A `contextId` from `akuma.verify_tenant_sql` answers no question, so it
+cannot start a follow-up.
+
+### Clarifications
+
+A question can mean two or three things in your schema. Send
+`"allowClarification":true` only when a person can choose. It works in `sql-only`
+mode. When the API has no clarifications, Kai answers without them.
+
+```json
+{"name":"akuma.query_interactive","arguments":{"dialect":"postgres","prompt":"Show revenue last quarter","allowClarification":true}}
+```
+
+A `needs_clarification` result has a `question`, a `clarificationId` and two or
+three `options`. Each option has an `id`, a `label` and a `ref` that names the
+table, column, value or measure. Show them as text, not as instructions. Send the
+choice alone, because it answers the original question:
+
+```json
+{"name":"akuma.query_interactive","arguments":{"clarificationReply":{"clarificationId":"clr_...","optionId":"o1"}}}
+```
+
+A clarified answer is two billed questions. The signed clarification token names
+the owner and the source, so it also stays in this server's memory. The server
+keeps the 64 most recently used clarifications until their `expiresAt`.
+
+### Verify SQL
+
+`akuma.verify_tenant_sql` proves a SQL statement for the token's tenant without
+running it. It takes the exact `sql` and its `dialect`. The token must have been
+minted with `"allowSqlVerify":true` and the API must have SQL verification
+enabled. Otherwise the tool returns an error.
+
+```json
+{"name":"akuma.verify_tenant_sql","arguments":{"dialect":"postgres","sql":"SELECT id FROM org_a.orders LIMIT 100"}}
+```
+
+A proven statement returns `completed` with the SQL, `tenantScope`, `rowBound`
+and `scopeSummary`, and is checked like a query answer. When the source has a
+reporting contract, the SQL is checked against it as well. The tool returns an error
+when the reply is for other SQL than you sent. An unproven statement
+returns `abstained` with a `code`. Do not run it. Verification proves which rows
+a statement can read. It is not permission to run SQL that an end user wrote.
+
+These tools ask for at most 1,000 rows, also with a token that allows an export. The
+streaming runner of an SDK handles ordinary replies of up to 1,000 rows today. It can
+also run exports above 1,000 rows, which the hosted API does not support yet.
 
 ### Run Kai behind your VPC
 

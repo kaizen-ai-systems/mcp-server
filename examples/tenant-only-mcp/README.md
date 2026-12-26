@@ -2,7 +2,7 @@
 
 ## 1. Pick a starting point
 
-Use an owner key only in a trusted personal client that should see the full tool catalog. For a customer session, use a short-lived `kzt_v1.` token. It binds one source and tenant and exposes only `akuma.query_interactive`.
+Use an owner key only in a trusted personal client that should see the full tool catalog. For a customer session, use a short-lived `kzt_v1.` token. It binds one source and tenant and exposes only `akuma.query_interactive` and `akuma.verify_tenant_sql`. The second tool needs a token minted with `"allowSqlVerify":true` and an API that supports SQL verification. The hosted API does not support it yet, so the tool returns an error there.
 
 ## 2. Install
 
@@ -32,7 +32,7 @@ Merge [Claude Desktop's config](claude_desktop_config.json) into `claude_desktop
 
 ## 5. Read the output
 
-In this directory, run `python3 smoke_tenant_mcp.py` for an offline check. It starts the binary with a demo token, verifies the one tenant tool and checks that `enzan.summary` returns JSON-RPC error `-32602`. With a real token, ask “How many orders?” Show an answer only for `completed`. Ask the user to choose on `needs_clarification` and withhold answers on `abstained` or `rejected`. In tenant mode the server returns a completed answer only with a verified `tenantScope` receipt, and only the status for `rejected`.
+In this directory, run `python3 smoke_tenant_mcp.py` for an offline check. It starts the binary with a demo token, verifies the two tenant tools and checks that `enzan.summary` returns JSON-RPC error `-32602`. With a real token, ask “How many orders?” Show an answer only for `completed`, and withhold answers on `abstained` or `rejected`. Ask the user to choose on `needs_clarification`. A tenant token gets one only when the call allows it with `"allowClarification":true` and the API supports tenant clarifications. The hosted API does not support them yet and answers without one. In tenant mode the server returns a completed answer only with a verified `tenantScope` receipt, and only the status for `rejected`.
 
 ## 6. Take the next step
 

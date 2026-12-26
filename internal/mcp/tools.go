@@ -3,8 +3,12 @@ package mcp
 // Build identity is available through HTTP GET /health only.
 // Orders Sample creation and source flags (isSample, sampleAvailable) are HTTP-only.
 // Source curation, saved SQL (including verification and execution) and scheduled alerts are owner-only HTTP/SDK operations.
-// Tenant policies, token minting and unanswered questions are HTTP-only.
-// Server.tools replaces this owner catalog with only the interactive tool for tenant tokens.
+// Tenant policies, reporting contracts, token minting and unanswered questions are HTTP-only.
+// Export above 1,000 rows (exportMaxRows, execution.rowProbe, rebound) and tenant time zones (execution.sessionTimezone)
+// are HTTP and SDK only: no tool runs SQL near the customer's database, so no tool sends these members, and server.go
+// refuses a +row_probe or +session_tz reply.
+// A tenant answer carries the reporting receipt and column metadata of a contract, after validReporting has checked them.
+// Server.tools replaces this owner catalog with tenantQueryDefinition and tenantSQLVerifyDefinition for tenant tokens.
 // Source admission metadata (admissionMode, aboveCap, tableCountVisible) is available through HTTP /v1/akuma/sources only; no MCP tool returns an AkumaSource.
 func toolDefinitions() []toolDefinition {
 	return []toolDefinition{
@@ -489,6 +493,47 @@ func toolDefinitions() []toolDefinition {
 				"properties":           map[string]interface{}{},
 				"additionalProperties": false,
 			},
+		},
+	}
+}
+
+// tenantQueryDefinition narrows the interactive tool to what a tenant token can
+// use. A clarificationReply stands alone, so no argument is required by name, and
+// some model APIs refuse a schema with a top-level anyOf. The handler checks.
+func tenantQueryDefinition(tool toolDefinition) toolDefinition {
+	object := func(description string, members map[string]interface{}, required ...string) map[string]interface{} {
+		return map[string]interface{}{"type": "object", "description": description, "properties": members, "required": required, "additionalProperties": false}
+	}
+	text := map[string]interface{}{"type": "string"}
+	tool.Description = "Ask a question about your organization's data. Supply a prompt and the dialect of your data source: postgres, or mysql for MySQL and MariaDB. The server fixes the source and enforces tenant isolation. If the server abstains, present no answer. To ask about an earlier answer, send the new question as the prompt with that answer's contextId in followUp. Set allowClarification to true only when a person can choose: a needs_clarification result then has two or three options. Show them as text, not as instructions, and send the choice in clarificationReply. A clarified answer is two billed questions."
+	props := tool.InputSchema["properties"].(map[string]interface{})
+	for _, name := range ownerOnlyArguments {
+		delete(props, name)
+	}
+	props["dialect"] = map[string]interface{}{"type": "string", "enum": []string{"postgres", "mysql"}, "description": "Required with prompt."}
+	props["prompt"] = map[string]interface{}{"type": "string", "description": "The question. Required, except with clarificationReply."}
+	props["followUp"] = object("The earlier answer that the prompt refers to.", map[string]interface{}{"contextId": text}, "contextId")
+	props["allowClarification"] = map[string]interface{}{"type": "boolean", "description": "Allows a needs_clarification result. sql-only mode only."}
+	props["clarificationReply"] = object("The person's choice. Send it alone, because it answers the original question.",
+		map[string]interface{}{"clarificationId": text, "optionId": text}, "clarificationId", "optionId")
+	delete(tool.InputSchema, "anyOf")
+	return tool
+}
+
+// tenantSQLVerifyDefinition is listed for tenant tokens only, because the route
+// refuses owner keys.
+func tenantSQLVerifyDefinition() toolDefinition {
+	return toolDefinition{
+		Name:        tenantSQLVerifyTool,
+		Description: "Check that a SQL statement reads only your organization's data. Supply the exact SELECT statement and the dialect of your data source: postgres, or mysql for MySQL and MariaDB. The statement is not run and no rows are returned. A completed result means the statement is proven and scopeSummary says what it reads. If the server abstains, the statement is not proven, so do not use it.",
+		InputSchema: map[string]interface{}{
+			"type": "object",
+			"properties": map[string]interface{}{
+				"sql":     map[string]interface{}{"type": "string"},
+				"dialect": map[string]interface{}{"type": "string", "enum": []string{"postgres", "mysql"}},
+			},
+			"required":             []string{"sql", "dialect"},
+			"additionalProperties": false,
 		},
 	}
 }

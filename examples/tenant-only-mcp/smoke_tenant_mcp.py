@@ -42,11 +42,10 @@ if init["result"]["protocolVersion"] != "2025-06-18":
     raise SystemExit("Unexpected protocol version.")
 
 tools = listing["result"]["tools"]
-if [tool["name"] for tool in tools] != ["akuma.query_interactive"]:
+if [tool["name"] for tool in tools] != ["akuma.query_interactive", "akuma.verify_tenant_sql"]:
     raise SystemExit("Unexpected tenant tool list.")
-properties = tools[0]["inputSchema"]["properties"]
-if properties["dialect"]["enum"] != ["postgres", "mysql"]:
+if any(t["inputSchema"]["properties"]["dialect"]["enum"] != ["postgres", "mysql"] for t in tools):
     raise SystemExit("Expected PostgreSQL and MySQL only.")
 if blocked.get("error", {}).get("code") != -32602:
     raise SystemExit("Expected enzan.summary to be refused with -32602.")
-print("PASS: only akuma.query_interactive (postgres, mysql), enzan.summary refused (-32602)")
+print("PASS: only the two tenant tools (postgres, mysql), enzan.summary refused (-32602)")

@@ -13,7 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"slices"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -25,33 +25,45 @@ type Server struct {
 	writer *bufio.Writer
 	logger *slog.Logger
 	client *kaizenAPIClient
+
+	// What a tenant's later calls refer to.
+	contexts       artifactStore[queryContext]
+	clarifications artifactStore[pendingClarification]
+	// refusedMembers are the optionalMembers without which a question was answered
+	// after it was refused with them.
+	refusedMembers []string
 }
 
-const interactiveTool = "akuma.query_interactive"
+const (
+	interactiveTool     = "akuma.query_interactive"
+	tenantSQLVerifyTool = "akuma.verify_tenant_sql"
+)
+
+// ownerOnlyArguments are the arguments of akuma.query_interactive that a tenant
+// token cannot use. The API stores no clarification of a tenant query.
+var ownerOnlyArguments = []string{"sourceId", "guardrails", "maxRows", "clarificationToken", "optionId", "idempotencyKey"}
 
 func (s *Server) tenantOnly() bool {
 	return s.client != nil && strings.HasPrefix(strings.TrimSpace(s.client.apiKey), "kzt_v1.")
 }
 
+// mintOnly reports a restricted key, which the API accepts for minting tenant
+// tokens only. Every tool would fail with it.
+func (s *Server) mintOnly() bool {
+	return s.client != nil && strings.HasPrefix(strings.TrimSpace(s.client.apiKey), "kz_mint_")
+}
+
 func (s *Server) tools() []toolDefinition {
+	if s.mintOnly() {
+		return []toolDefinition{}
+	}
 	tools := toolDefinitions()
 	if !s.tenantOnly() {
 		return tools
 	}
 	for _, tool := range tools {
 		if tool.Name == interactiveTool {
-			tool.Description = "Ask a question about your organization's data. Supply a prompt and the dialect of your data source: postgres, or mysql for MySQL and MariaDB. The server fixes the source and enforces tenant isolation. If the server abstains, present no answer."
-			props := tool.InputSchema["properties"].(map[string]interface{})
-			delete(props, "sourceId")
-			delete(props, "guardrails")
-			delete(props, "maxRows")
-			props["dialect"] = map[string]interface{}{"type": "string", "enum": []string{"postgres", "mysql"}}
-			for _, shape := range tool.InputSchema["anyOf"].([]map[string]interface{}) {
-				if required := shape["required"].([]string); !slices.Contains(required, "dialect") {
-					shape["required"] = append(required, "dialect")
-				}
-			}
-			return []toolDefinition{tool}
+			return []toolDefinition{tenantQueryDefinition(tool), tenantSQLVerifyDefinition()}
 		}
 	}
 	return []toolDefinition{}
@@ -179,13 +191,19 @@ func (s *Server) handleToolCall(raw json.RawMessage) (interface{}, *jsonRPCError
 	if err := json.Unmarshal(raw, &params); err != nil {
 		return nil, &jsonRPCError{Code: -32602, Message: "invalid tool call params", Data: err.Error()}
 	}
+	if s.mintOnly() {
+		return nil, &jsonRPCError{Code: -32602, Message: "A mint-only key cannot call Kai tools. Start the server with a tenant token or an owner key."}
+	}
+	if !s.tenantOnly() && params.Name == tenantSQLVerifyTool {
+		return nil, &jsonRPCError{Code: -32602, Message: "unknown tool", Data: params.Name}
+	}
 	if s.tenantOnly() {
-		if params.Name != interactiveTool {
+		if params.Name != interactiveTool && params.Name != tenantSQLVerifyTool {
 			return nil, &jsonRPCError{Code: -32602, Message: "tool unavailable"}
 		}
-		for _, name := range []string{"sourceId", "guardrails", "maxRows"} {
+		for _, name := range ownerOnlyArguments {
 			if _, supplied := params.Arguments[name]; supplied {
-				return nil, &jsonRPCError{Code: -32602, Message: "query override unavailable"}
+				return nil, &jsonRPCError{Code: -32602, Message: name + " is unavailable with a tenant token"}
 			}
 		}
 	}
@@ -201,8 +219,14 @@ func (s *Server) handleToolCall(raw json.RawMessage) (interface{}, *jsonRPCError
 	switch params.Name {
 	case "akuma.query":
 		data, err = s.callAkumaQuery(ctx, params.Arguments)
-	case "akuma.query_interactive":
-		data, err = s.callAkumaQueryInteractive(ctx, params.Arguments)
+	case interactiveTool:
+		if s.tenantOnly() {
+			data, err = s.callTenantQuery(ctx, params.Arguments)
+		} else {
+			data, err = s.callAkumaQueryInteractive(ctx, params.Arguments)
+		}
+	case tenantSQLVerifyTool:
+		data, err = s.callVerifyTenantSQL(ctx, params.Arguments)
 	case "akuma.explain":
 		data, err = s.callAkumaExplain(ctx, params.Arguments)
 	case "akuma.schema":
@@ -271,6 +295,9 @@ func (s *Server) handleToolCall(raw json.RawMessage) (interface{}, *jsonRPCError
 		return nil, &jsonRPCError{Code: -32602, Message: "unknown tool", Data: params.Name}
 	}
 
+	if s.tenantOnly() {
+		data, err = withoutArtifacts(data, err)
+	}
 	if err != nil {
 		// typedBodyError carries a meaningful response body alongside a
 		// transport failure status or semantic failure state. Thread BOTH
@@ -313,17 +340,6 @@ func (s *Server) callAkumaQueryInteractive(ctx context.Context, args map[string]
 	idempotencyKey, _ := args["idempotencyKey"].(string)
 	consume := strings.TrimSpace(clarificationToken) != ""
 
-	// The dialect selects the checker the receipt must name, so a tenant call
-	// always states it, consumes included. The API matches it to the source.
-	dialect, _ := args["dialect"].(string)
-	if s.tenantOnly() {
-		dialect = strings.ToLower(strings.TrimSpace(dialect))
-		if dialect != "postgres" && dialect != "mysql" {
-			return nil, errors.New("dialect must be postgres or mysql")
-		}
-		args["dialect"] = dialect
-	}
-
 	var (
 		payload map[string]interface{}
 		headers map[string]string
@@ -343,9 +359,6 @@ func (s *Server) callAkumaQueryInteractive(ctx context.Context, args map[string]
 			"clarificationToken": clarificationToken,
 			"optionId":           optionID,
 		}
-		if s.tenantOnly() {
-			payload["dialect"] = dialect
-		}
 		headers = map[string]string{"Idempotency-Key": idempotencyKey}
 	} else {
 		// Fresh query path: idempotencyKey/optionId are not allowed without a
@@ -364,7 +377,7 @@ func (s *Server) callAkumaQueryInteractive(ctx context.Context, args map[string]
 	}
 
 	// Owner clients can inspect typed error bodies. Tenant clients must never
-	// receive upstream diagnostics, even in the text version of a tool error.
+	// receive upstream diagnostics, so callTenantQuery is separate.
 	data, err := s.callPreservingTypedBodyWithHeaders(ctx, http.MethodPost, "/v1/akuma/queries/interactive", payload, headers, []int{
 		http.StatusBadRequest,
 		http.StatusUnauthorized,
@@ -379,12 +392,6 @@ func (s *Server) callAkumaQueryInteractive(ctx context.Context, args map[string]
 		http.StatusGatewayTimeout,
 		http.StatusInternalServerError,
 	})
-	if s.tenantOnly() {
-		if err != nil {
-			return nil, errors.New("tenant query failed")
-		}
-		return tenantInteractiveResponse(data, dialect)
-	}
 	if err != nil {
 		return nil, err
 	}
@@ -397,9 +404,66 @@ func (s *Server) callAkumaQueryInteractive(ctx context.Context, args map[string]
 	return data, nil
 }
 
+// tenantDialect returns the dialect in the API's spelling. It selects the checker
+// that tenantScope must name, so every tenant call states it. The API matches it
+// to the source.
+func tenantDialect(args map[string]any) (string, error) {
+	dialect, _ := args["dialect"].(string)
+	dialect = strings.ToLower(strings.TrimSpace(dialect))
+	if dialect != "postgres" && dialect != "mysql" {
+		return "", errors.New("dialect must be postgres or mysql")
+	}
+	return dialect, nil
+}
+
+func (s *Server) callVerifyTenantSQL(ctx context.Context, args map[string]any) (map[string]any, error) {
+	dialect, err := tenantDialect(args)
+	if err != nil {
+		return nil, err
+	}
+	sqlText, _ := args["sql"].(string)
+	if strings.TrimSpace(sqlText) == "" {
+		return nil, errors.New("sql is required")
+	}
+	request := map[string]any{"sql": sqlText, "dialect": dialect}
+	data, err := s.client.call(ctx, http.MethodPost, "/v1/akuma/queries/verify", request)
+	if err != nil {
+		return nil, errors.New("tenant SQL verification failed")
+	}
+	if data["status"] == "completed" && !provesSubmittedSQL(data, sqlText) {
+		return nil, errors.New("tenant SQL verification does not match the request")
+	}
+	return s.tenantInteractiveResponse(data, request)
+}
+
+// provesSubmittedSQL reports whether a completed verification is for this SQL and
+// for the terms of every request from here: the default row cap and no probe. A
+// verification runs nothing, so no transaction can be behind its proof.
+// tenantInteractiveResponse checks the dialect.
+func provesSubmittedSQL(data map[string]any, sqlText string) bool {
+	result, _ := data["result"].(map[string]any)
+	bound, _ := data["rowBound"].(map[string]any)
+	summary, _ := data["scopeSummary"].(map[string]any)
+	scope, _ := data["tenantScope"].(map[string]any)
+	checker, _ := scope["checker"].(string)
+	return result["sql"] == sqlText && summary != nil && !tenantCheckers[checker].dbTxn &&
+		bound["source"] == "saved" && bound["cap"] == float64(1000) && bound["probeRequested"] == false
+}
+
 // Filter once, before handleToolCall builds both text and structuredContent.
-func tenantInteractiveResponse(data map[string]any, dialect string) (map[string]any, error) {
+// request is what the API answered. A verification has no prompt.
+func (s *Server) tenantInteractiveResponse(data, request map[string]any) (map[string]any, error) {
+	dialect, _ := request["dialect"].(string)
+	question, _ := request["prompt"].(string)
 	status, _ := data["status"].(string)
+	_, receipt := data["reporting"]
+	_, described := data["columnMetadata"]
+	if status != "completed" && (receipt || described) {
+		return nil, errors.New("reporting contract could not be verified")
+	}
+	if status == "needs_clarification" && request["clarifications"] != nil {
+		return s.holdClarification(data, request, time.Now())
+	}
 	switch status {
 	case "completed":
 		scope, _ := data["tenantScope"].(map[string]any)
@@ -407,26 +471,32 @@ func tenantInteractiveResponse(data map[string]any, dialect string) (map[string]
 		if (hasCode && code != "") || !validTenantScope(scope, dialect) {
 			return nil, errors.New("tenant scope could not be verified")
 		}
+		if !validReporting(data, dialect) {
+			return nil, errors.New("reporting contract could not be verified")
+		}
 		// Validate the full claims before removing owner-only fields.
 		if err := validateAkumaInteractiveResponse(data); err != nil {
 			return nil, err
 		}
-		claims, _ := data["confirmedSemantics"].([]any)
-		for _, claim := range claims {
-			entry := claim.(map[string]any)
-			delete(entry, "confirmedBy")
-			delete(entry, "confirmedAt")
-			delete(entry, "promotionRecordDigest")
+		// A completed reply that also refuses, abstains or asks is not one.
+		result, _ := data["result"].(map[string]any)
+		visible, ok := completedReply(data)
+		if !ok || given(data, "clarification", "refusal") || given(result, "error", "clarification", "abstain") {
+			return nil, errTenantReply
 		}
-		return data, nil
-	case "needs_clarification":
-		if err := validateAkumaInteractiveResponse(data); err != nil {
+		reply := visible.(map[string]any)
+		if err := s.holdReceipt(data, reply, question, time.Now()); err != nil {
 			return nil, err
 		}
-		return map[string]any{"status": status, "clarification": data["clarification"]}, nil
+		return reply, nil
 	case "abstained":
+		// It withholds the answer, so a reply that also has one, asks or refuses
+		// is not an abstention.
+		if validateAkumaInteractiveResponse(data) != nil || given(data, "result", "receipt", "refusal", "tenantScope", "rowBound", "scopeSummary") {
+			return nil, errTenantReply
+		}
 		reply := map[string]any{"status": status}
-		if code, ok := data["code"].(string); ok {
+		if code, ok := data["code"].(string); ok && abstentionCode.MatchString(code) {
 			reply["code"] = code
 		}
 		return reply, nil
@@ -438,26 +508,140 @@ func tenantInteractiveResponse(data map[string]any, dialect string) (map[string]
 	}
 }
 
+// tenantCheckers are the values of tenantScope.checker that this server accepts,
+// and the only place that knows them. Two kinds are left out. A value with
+// +session_tz is for SQL that is correct only in the time zone of the token, in
+// which an agent does not run it. A value with +row_probe is for a caller that
+// declared the row probe, which this server never does.
+var tenantCheckers = map[string]struct {
+	dialect string
+	dbTxn   bool // the API ran the SQL in a transaction
+}{
+	"sql_parser_pg":        {dialect: "postgres"},
+	"sql_parser_pg+db_txn": {dialect: "postgres", dbTxn: true},
+	"sql_parser_mysql":     {dialect: "mysql"},
+}
+
 // validTenantScope checks a receipt against the requested dialect.
 func validTenantScope(scope map[string]any, dialect string) bool {
-	if scope["verified"] != true || !validTableCount(scope["scopedTables"]) || !validTableCount(scope["sharedReferenceTables"]) {
+	if scope["verified"] != true || !validCount(scope["scopedTables"]) || !validCount(scope["sharedReferenceTables"]) {
 		return false
 	}
-	mysql := scope["checker"] == "sql_parser_mysql"
-	if mysql != (dialect == "mysql") {
+	name, _ := scope["checker"].(string)
+	checker, known := tenantCheckers[name]
+	if !known || checker.dialect != dialect {
 		return false
 	}
 	switch scope["mode"] {
 	case "column_ast", "schema_per_tenant":
-		return scope["rlsArmed"] == false && (mysql || scope["checker"] == "sql_parser_pg")
+		// An executed PostgreSQL answer names the transaction even when no
+		// row level security setting was armed in it.
+		return scope["rlsArmed"] == false
 	case "column_ast_and_rls":
-		return scope["rlsArmed"] == true && scope["checker"] == "sql_parser_pg+db_txn"
+		return scope["rlsArmed"] == true && checker.dbTxn
 	default:
 		return false
 	}
 }
 
-func validTableCount(value any) bool {
+var contractHash = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// validReporting checks the optional reporting receipt and column metadata of a
+// completed answer. Members it does not know are ignored here and left out by
+// completedMembers.
+func validReporting(data map[string]any, dialect string) bool {
+	metadata, described := data["columnMetadata"]
+	raw, present := data["reporting"]
+	if !present {
+		return !described
+	}
+	checker := "reporting_ast_pg"
+	if dialect == "mysql" {
+		checker = "reporting_ast_mysql"
+	}
+	reporting, _ := raw.(map[string]any)
+	hash, _ := reporting["contractHash"].(string)
+	rules, _ := reporting["rules"].(map[string]any)
+	measures, listed := rules["measures"].([]any)
+	// Only a checker that is not in tenantCheckers comes with a time zone.
+	if _, zoned := reporting["timezone"]; zoned {
+		return false
+	}
+	if reporting["verified"] != true || reporting["checker"] != checker || !contractHash.MatchString(hash) ||
+		!positiveInteger(reporting["contractRevision"]) || !listed ||
+		!validCount(rules["requiredFilters"]) || !validCount(rules["enumColumns"]) || !validCount(rules["unitColumns"]) {
+		return false
+	}
+	for _, measure := range measures {
+		if _, ok := measure.(string); !ok {
+			return false
+		}
+	}
+	entries, ok := metadata.([]any)
+	return !described || ok && validColumnMetadata(entries)
+}
+
+func validColumnMetadata(entries []any) bool {
+	names, indexes := make(map[string]int), make(map[any]bool)
+	for _, raw := range entries {
+		entry, _ := raw.(map[string]any)
+		name, named := entry["name"].(string)
+		if !named || !validCount(entry["index"]) || indexes[entry["index"]] || !optionalStrings(entry, "table", "column", "aggregate", "measure") {
+			return false
+		}
+		names[name]++
+		indexes[entry["index"]] = true
+		if raw, ok := entry["enum"]; ok {
+			enum, _ := raw.(map[string]any)
+			values, ok := enum["values"].(map[string]any)
+			if !ok || enum["type"] != "integer" && enum["type"] != "string" {
+				return false
+			}
+			for _, label := range values {
+				if _, ok := label.(string); !ok {
+					return false
+				}
+			}
+		}
+	}
+	for _, raw := range entries {
+		entry := raw.(map[string]any)
+		rawUnit, ok := entry["unit"]
+		if !ok {
+			continue
+		}
+		unit, _ := rawUnit.(map[string]any)
+		scale, _ := unit["scale"].(float64)
+		if unit["unit"] != "minor" || !validCount(unit["scale"]) || scale > 6 || !optionalStrings(unit, "currencyColumn", "currency", "currencyOutput") {
+			return false
+		}
+		// The currency is read from exactly one other column, and by its name.
+		if output, ok := unit["currencyOutput"].(string); ok {
+			others := names[output]
+			if entry["name"] == output {
+				others--
+			}
+			if output == "" || others != 1 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// optionalStrings reports whether every named member that is present is a string.
+func optionalStrings(entry map[string]any, fields ...string) bool {
+	for _, field := range fields {
+		if value, present := entry[field]; present {
+			if _, ok := value.(string); !ok {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func validCount(value any) bool {
 	switch v := value.(type) {
 	case float64:
 		return v >= 0 && math.Trunc(v) == v
