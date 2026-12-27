@@ -656,6 +656,7 @@ jobs:
           for platform in linux/amd64 linux/arm64; do
             DOCKER_CONFIG="$anonymous" docker pull --quiet --platform "$platform" "$IMAGE@$DIGEST" > /dev/null \
               || { echo "::error::docker pull without credentials failed for $platform of $IMAGE@$DIGEST."; exit 1; }
+            docker image rm "$IMAGE@$DIGEST" > /dev/null
           done
           rm -rf "$anonymous"
           echo "A client without credentials reads and pulls $IMAGE:$VERSION as $DIGEST on both platforms."
