@@ -1,5 +1,7 @@
 # Kaizen MCP Server
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-kaizen-ai-systems-mcp-server-2ae4ac24/badge.svg)](https://www.tensorblock.co/mcp/servers/github-kaizen-ai-systems-mcp-server-2ae4ac24)
+
 Model Context Protocol (MCP) server for Kaizen APIs over stdio.
 
 ## Examples
