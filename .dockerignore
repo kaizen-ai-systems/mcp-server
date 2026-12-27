@@ -1,0 +1,7 @@
+# Only the files that the Dockerfile copies enter the build context.
+**
+!go.mod
+!main.go
+!LICENSE
+!internal/mcp/*.go
+internal/mcp/*_test.go

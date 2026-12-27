@@ -1,0 +1,34 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.kaizen-ai-systems/mcp-server",
+  "title": "Kaizen MCP Server",
+  "description": "Ask PostgreSQL and MySQL questions in plain English, track AI costs and generate test data.",
+  "version": "0.27.1",
+  "websiteUrl": "https://www.kaizenaisystems.com",
+  "repository": {
+    "url": "https://github.com/kaizen-ai-systems/mcp-server",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/kaizen-ai-systems/mcp-server:0.27.1",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "KAIZEN_API_KEY",
+          "description": "Kaizen API key, or a short-lived tenant token for tenant-only mode.",
+          "isRequired": true,
+          "isSecret": true
+        },
+        {
+          "name": "KAIZEN_API_BASE_URL",
+          "description": "Base URL of the Kaizen API.",
+          "default": "https://api.kaizenaisystems.com"
+        }
+      ]
+    }
+  ]
+}
