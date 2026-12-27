@@ -1,0 +1,826 @@
+name: Publish OCI image and MCP Registry entry
+
+# Install as .github/workflows/publish-oci-mcp-registry.yml in kaizen-ai-systems/mcp-server.
+# It runs for a release tag, or by hand from main for a tag that already exists.
+# Order of the writes: image by digest, attestation, version tag, MCP Registry record, latest tag.
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag, for example v0.27.1. Run from main."
+        required: true
+        type: string
+
+concurrency:
+  group: publish-oci-mcp-registry
+  cancel-in-progress: false
+  # Up to 100 runs wait for their turn. The default keeps one and cancels it when another run arrives.
+  queue: max
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  IMAGE: ghcr.io/kaizen-ai-systems/mcp-server
+  SERVER_NAME: io.github.kaizen-ai-systems/mcp-server
+  REGISTRY_URL: https://registry.modelcontextprotocol.io
+  # The one rule for every read of the MCP Registry. jq gets the response as the input
+  # and server.json as $expected. The record must be active and equal to server.json.
+  REGISTRY_RECORD_MATCHES: >-
+    length == 1 and ($expected | length) == 1
+    and .[0]._meta["io.modelcontextprotocol.registry/official"].status == "active"
+    and .[0].server == $expected[0]
+  # The one rule for every image config, local or served by GHCR. jq gets the config
+  # object, the server name as $name and the API default of server.json as $api.
+  IMAGE_CONFIG_MATCHES: >-
+    .User == "65532:65532" and .Entrypoint == ["/mcp-server"] and (.Cmd // []) == []
+    and ((.Env // []) | any(. == "KAIZEN_API_BASE_URL=" + $api))
+    and .Labels["io.modelcontextprotocol.server.name"] == $name
+
+jobs:
+  verify:
+    if: github.repository == 'kaizen-ai-systems/mcp-server'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      tag_commit: ${{ steps.release.outputs.tag_commit }}
+      source_date_epoch: ${{ steps.release.outputs.source_date_epoch }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Resolve and verify the release tag
+        id: release
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          # The input is untrusted text. It is compared, never run, and printed only after it matches.
+          case "$GITHUB_EVENT_NAME" in
+            push)
+              [[ "$GITHUB_REF" == refs/tags/* ]] || { echo "::error::Expected a tag push."; exit 1; }
+              tag="$GITHUB_REF_NAME"
+              ;;
+            workflow_dispatch)
+              [[ "$GITHUB_REF" == refs/heads/main ]] || { echo "::error::Run this workflow from main and give the tag as the input."; exit 1; }
+              tag="$INPUT_TAG"
+              ;;
+            *)
+              echo "::error::Unsupported event."
+              exit 1
+              ;;
+          esac
+          semver='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          [[ "$tag" =~ $semver ]] || { echo "::error::The tag must look like v1.2.3."; exit 1; }
+
+          # Read main and the tags as they are now. A re-run keeps the event and the checkout
+          # of the first attempt, so nothing that was fetched earlier is trusted.
+          git fetch --no-tags --prune --force origin '+refs/heads/main:refs/remotes/origin/main' '+refs/tags/*:refs/tags/*'
+          tag_commit="$(git rev-parse --verify --quiet "refs/tags/$tag^{commit}")" || { echo "::error::Tag $tag does not exist."; exit 1; }
+          git merge-base --is-ancestor "$tag_commit" origin/main || { echo "::error::Tag $tag is not on main."; exit 1; }
+          # A tag run builds the tagged commit itself. A tag that moved needs a new run.
+          if [[ "$GITHUB_EVENT_NAME" == push && "$tag_commit" != "$GITHUB_SHA" ]]; then
+            echo "::error::Tag $tag no longer names the commit of this run. Start a new run from main."
+            exit 1
+          fi
+          # The jobs build the commit of this run. It must hold the files of the tag.
+          # After the tag, main may differ under .github only.
+          git diff --quiet "$tag_commit" "$GITHUB_SHA" -- . ':(exclude).github' || { echo "::error::The commit of this run differs from $tag outside .github. Publish a new version."; exit 1; }
+          # This workflow moves the latest tag, so it publishes the newest release only.
+          newest="$(git tag --list 'v*' | grep -E "$semver" | sort -V | tail -n 1)"
+          [[ "$newest" == "$tag" ]] || { echo "::error::$tag is not the newest release tag ($newest)."; exit 1; }
+          {
+            echo "version=${tag#v}"
+            echo "tag_commit=$tag_commit"
+            echo "source_date_epoch=$(git log -1 --format=%ct "$tag_commit")"
+          } >> "$GITHUB_OUTPUT"
+      - name: Match the tag and server.json
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          jq -e --arg name "$SERVER_NAME" --arg version "$VERSION" --arg image "$IMAGE" '
+            .name == $name and .version == $version
+            and (.packages | length) == 1
+            and .packages[0].registryType == "oci"
+            and .packages[0].identifier == ($image + ":" + $version)
+          ' server.json > /dev/null || { echo "::error::server.json does not describe $IMAGE:$VERSION as $SERVER_NAME."; exit 1; }
+      - name: Run the tests offline in the pinned build image
+        run: |
+          set -euo pipefail
+          # These tests also compare server.json, the Dockerfile and the README with the server version.
+          # shellcheck disable=SC2016
+          builder="$(sed -n 's/^FROM --platform=\$BUILDPLATFORM \(golang:[^ ]*@sha256:[0-9a-f]\{64\}\) AS build$/\1/p' Dockerfile)"
+          [[ -n "$builder" ]] || { echo "::error::The Dockerfile has no golang build stage pinned by digest."; exit 1; }
+          docker run --rm --network none --user "$(id -u):$(id -g)" \
+            --volume "$GITHUB_WORKSPACE:/src:ro" --workdir /src \
+            --env HOME=/tmp --env GOCACHE=/tmp/go-cache --env GOPROXY=off --env GOTOOLCHAIN=local \
+            --env GOFLAGS="-mod=readonly -buildvcs=false" \
+            "$builder" go test -count=1 ./...
+      - name: Read the MCP Registry state
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          # include_deleted makes a withdrawn version visible, so it is never taken for a free one.
+          url="$REGISTRY_URL/v0/servers/${SERVER_NAME//\//%2F}/versions/$VERSION?include_deleted=true"
+          record="$RUNNER_TEMP/registry-record.json"
+          # Prints one state: absent, verified, mismatch_or_inactive, or unreadable with the reason.
+          # The arguments are the time limits of the read for curl.
+          registry_state() {
+            local code
+            code="$(curl -sS --proto '=https' "$@" -o "$record" -w '%{http_code}' "$url")" || { echo "unreadable (the transfer failed)"; return 0; }
+            case "$code" in
+              404) echo absent ;;
+              200)
+                # A body that is not exactly one JSON object says nothing about the record.
+                if ! jq -es 'length == 1 and (.[0] | type == "object")' "$record" > /dev/null; then
+                  echo "unreadable (HTTP 200 without a single JSON object)"
+                elif jq -es --slurpfile expected server.json "$REGISTRY_RECORD_MATCHES" "$record" > /dev/null; then
+                  echo verified
+                else
+                  echo mismatch_or_inactive
+                fi
+                ;;
+              *) echo "unreadable (HTTP $code)" ;;
+            esac
+          }
+          state="$(registry_state --max-time 30 --retry 3 --retry-max-time 60)"
+          case "$state" in
+            absent) echo "::notice::The MCP Registry does not list $SERVER_NAME $VERSION yet." ;;
+            verified) echo "::notice::The MCP Registry lists $SERVER_NAME $VERSION as an active record equal to server.json." ;;
+            mismatch_or_inactive)
+              echo "::error::The MCP Registry holds $SERVER_NAME $VERSION as a record that is not active or differs from server.json. A registry version cannot be replaced. Publish a new version."
+              exit 1
+              ;;
+            *)
+              echo "::error::The MCP Registry state of $SERVER_NAME $VERSION is $state. Nothing is assumed. Re-run the job."
+              exit 1
+              ;;
+          esac
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: mcp-registry
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+      RELEASE_COMMIT: ${{ needs.verify.outputs.tag_commit }}
+      SOURCE_DATE_EPOCH: ${{ needs.verify.outputs.source_date_epoch }}
+      BUILDKIT_IMAGE: moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+      PUBLISHER_VERSION: v1.8.45
+      PUBLISHER_SHA256: bc5788bfe84a5766eaed844a17116c12dc4ea1e90d840fa2fa723f7561d05a83
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify the release again after the approval
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          # The input is untrusted text. It is compared, never run, and printed only after it matches.
+          case "$GITHUB_EVENT_NAME" in
+            push)
+              [[ "$GITHUB_REF" == refs/tags/* ]] || { echo "::error::Expected a tag push."; exit 1; }
+              tag="$GITHUB_REF_NAME"
+              ;;
+            workflow_dispatch)
+              [[ "$GITHUB_REF" == refs/heads/main ]] || { echo "::error::Run this workflow from main and give the tag as the input."; exit 1; }
+              tag="$INPUT_TAG"
+              ;;
+            *)
+              echo "::error::Unsupported event."
+              exit 1
+              ;;
+          esac
+          semver='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          [[ "$tag" =~ $semver ]] || { echo "::error::The tag must look like v1.2.3."; exit 1; }
+
+          # Read main and the tags as they are now. A re-run keeps the event and the checkout
+          # of the first attempt, so nothing that was fetched earlier is trusted.
+          git fetch --no-tags --prune --force origin '+refs/heads/main:refs/remotes/origin/main' '+refs/tags/*:refs/tags/*'
+          tag_commit="$(git rev-parse --verify --quiet "refs/tags/$tag^{commit}")" || { echo "::error::Tag $tag does not exist."; exit 1; }
+          git merge-base --is-ancestor "$tag_commit" origin/main || { echo "::error::Tag $tag is not on main."; exit 1; }
+          # A tag run builds the tagged commit itself. A tag that moved needs a new run.
+          if [[ "$GITHUB_EVENT_NAME" == push && "$tag_commit" != "$GITHUB_SHA" ]]; then
+            echo "::error::Tag $tag no longer names the commit of this run. Start a new run from main."
+            exit 1
+          fi
+          # The jobs build the commit of this run. It must hold the files of the tag.
+          # After the tag, main may differ under .github only.
+          git diff --quiet "$tag_commit" "$GITHUB_SHA" -- . ':(exclude).github' || { echo "::error::The commit of this run differs from $tag outside .github. Publish a new version."; exit 1; }
+          # This workflow moves the latest tag, so it publishes the newest release only.
+          newest="$(git tag --list 'v*' | grep -E "$semver" | sort -V | tail -n 1)"
+          [[ "$newest" == "$tag" ]] || { echo "::error::$tag is not the newest release tag ($newest)."; exit 1; }
+          {
+            echo "version=${tag#v}"
+            echo "tag_commit=$tag_commit"
+            echo "source_date_epoch=$(git log -1 --format=%ct "$tag_commit")"
+          } >> "$GITHUB_OUTPUT"
+          # The lines above are the script of the first job, repeated after the approval.
+          # The release that was approved must be the release that is published.
+          if [[ "${tag#v}" != "$VERSION" || "$tag_commit" != "$RELEASE_COMMIT" ]]; then
+            echo "::error::Tag $tag changed after the first check of this run. Start a new run from main."
+            exit 1
+          fi
+      - name: Read the MCP Registry state again
+        id: registry
+        run: |
+          set -euo pipefail
+          # include_deleted makes a withdrawn version visible, so it is never taken for a free one.
+          url="$REGISTRY_URL/v0/servers/${SERVER_NAME//\//%2F}/versions/$VERSION?include_deleted=true"
+          record="$RUNNER_TEMP/registry-record.json"
+          # Prints one state: absent, verified, mismatch_or_inactive, or unreadable with the reason.
+          # The arguments are the time limits of the read for curl.
+          registry_state() {
+            local code
+            code="$(curl -sS --proto '=https' "$@" -o "$record" -w '%{http_code}' "$url")" || { echo "unreadable (the transfer failed)"; return 0; }
+            case "$code" in
+              404) echo absent ;;
+              200)
+                # A body that is not exactly one JSON object says nothing about the record.
+                if ! jq -es 'length == 1 and (.[0] | type == "object")' "$record" > /dev/null; then
+                  echo "unreadable (HTTP 200 without a single JSON object)"
+                elif jq -es --slurpfile expected server.json "$REGISTRY_RECORD_MATCHES" "$record" > /dev/null; then
+                  echo verified
+                else
+                  echo mismatch_or_inactive
+                fi
+                ;;
+              *) echo "unreadable (HTTP $code)" ;;
+            esac
+          }
+          state="$(registry_state --max-time 30 --retry 3 --retry-max-time 60)"
+          case "$state" in
+            absent | verified) echo "state=$state" >> "$GITHUB_OUTPUT" ;;
+            mismatch_or_inactive)
+              echo "::error::The MCP Registry holds $SERVER_NAME $VERSION as a record that is not active or differs from server.json. A registry version cannot be replaced. Publish a new version."
+              exit 1
+              ;;
+            *)
+              echo "::error::The MCP Registry state of $SERVER_NAME $VERSION is $state. Nothing is assumed. Re-run the job."
+              exit 1
+              ;;
+          esac
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.5
+      - name: Download and verify mcp-publisher
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/mcp-publisher"
+          asset=mcp-publisher_linux_amd64.tar.gz
+          base="https://github.com/modelcontextprotocol/registry/releases/download/$PUBLISHER_VERSION"
+          mkdir -p "$dir"
+          for name in "$asset" "$asset.sigstore.json"; do
+            curl -fsSL --proto '=https' --proto-redir '=https' --max-time 120 --retry 3 -o "$dir/$name" "$base/$name"
+          done
+          echo "$PUBLISHER_SHA256  $dir/$asset" | sha256sum --check --strict -
+          cosign verify-blob \
+            --bundle "$dir/$asset.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/$PUBLISHER_VERSION" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "$dir/$asset"
+          tar -xzf "$dir/$asset" -C "$dir" mcp-publisher
+      - name: Validate server.json with the MCP Registry
+        if: steps.registry.outputs.state == 'absent'
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/mcp-publisher/mcp-publisher" validate server.json
+      - name: Log in to GHCR
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GITHUB_TOKEN" | docker login "${IMAGE%%/*}" --username "$GITHUB_ACTOR" --password-stdin
+      - name: Look up the published image
+        id: existing
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          registry="${IMAGE%%/*}"
+          repo="${IMAGE#*/}"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          # request NAME URL [curl options] stores the body as $tmp/NAME and prints the HTTP status.
+          # A failed transfer is the exit status of curl, so call it as: code="$(request ...)" || ...
+          request() {
+            local name="$1" url="$2"
+            shift 2
+            curl -sS --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 60 --retry 3 --retry-max-time 60 \
+              -o "$tmp/$name" -w '%{http_code}' "$@" "$url"
+          }
+          # Prints what GHCR serves to the workflow token for a tag: its digest, absent or denied.
+          tag_digest() {
+            local code token
+            printf 'user = "%s:%s"\n' "$GITHUB_ACTOR" "$GITHUB_TOKEN" > "$tmp/login"
+            code="$(request token.json "https://$registry/token?service=$registry&scope=repository:$repo:pull" --config "$tmp/login")" || return 1
+            case "$code" in
+              200) ;;
+              401 | 403) echo denied; return 0 ;;
+              *) echo "::error::GHCR answered HTTP $code to the token request of this run." >&2; return 1 ;;
+            esac
+            token="$(jq -er '.token | strings | select(length > 0)' "$tmp/token.json")" || { echo "::error::GHCR gave no token to this run." >&2; return 1; }
+            printf 'Authorization: Bearer %s\n' "$token" > "$tmp/auth"
+            code="$(request tag.json "https://$registry/v2/$repo/manifests/$1" -H @"$tmp/auth" \
+              -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json')" || return 1
+            case "$code" in
+              200) echo "sha256:$(sha256sum < "$tmp/tag.json" | cut -d ' ' -f 1)" ;;
+              404) echo absent ;;
+              401 | 403) echo denied ;;
+              *) echo "::error::GHCR answered HTTP $code for $IMAGE:$1." >&2; return 1 ;;
+            esac
+          }
+          # This read decides the path of the run before anything is built. A published version tag is
+          # never built or written again, so its recovery needs no builder, base image or compiler.
+          published="$(tag_digest "$VERSION")" || { echo "::error::Could not read $IMAGE:$VERSION. Re-run the job."; exit 1; }
+          case "$published" in
+            sha256:*)
+              {
+                echo "origin=reused"
+                echo "digest=$published"
+              } >> "$GITHUB_OUTPUT"
+              echo "::notice::$IMAGE:$VERSION exists as $published. It is checked and reused. Nothing is built."
+              ;;
+            absent | denied)
+              # GHCR may refuse the read of a package that does not exist yet. The push decides:
+              # it creates the package, or fails when this run has no write access.
+              [[ "$published" == absent ]] || echo "::notice::GHCR refused the read of $IMAGE:$VERSION, as for a package that does not exist yet."
+              echo "origin=built" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "::error::Unexpected answer for $IMAGE:$VERSION: $published."
+              exit 1
+              ;;
+          esac
+      - name: Build and test the image before any push
+        if: steps.existing.outputs.origin == 'built'
+        run: |
+          set -euo pipefail
+          # Checks the config of a local image, then runs its server without a network and requires a
+          # real answer to initialize as this version.
+          smoke_test() {
+            local tested="$1" api request reply
+            api="$(jq -er '.packages[0].environmentVariables[] | select(.name == "KAIZEN_API_BASE_URL") | .default' server.json)"
+            docker image inspect "$tested" --format '{{json .Config}}' \
+              | jq -e --arg name "$SERVER_NAME" --arg api "$api" "$IMAGE_CONFIG_MATCHES" > /dev/null \
+              || { echo "::error::$tested has the wrong user, entrypoint, API default or server name label."; exit 1; }
+            request='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"release-smoke","version":"0"}}}'
+            reply="$(printf '%s\n' "$request" | docker run --rm -i --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges "$tested" 2> /dev/null)" \
+              || { echo "::error::The server in $tested did not run."; exit 1; }
+            jq -e --arg version "$VERSION" '.id == 1 and .result.serverInfo.version == $version' <<< "$reply" > /dev/null \
+              || { echo "::error::The server in $tested did not answer initialize as version $VERSION."; exit 1; }
+          }
+          docker buildx create --name release --driver docker-container --driver-opt "image=$BUILDKIT_IMAGE" --use
+          docker buildx build --platform linux/amd64 --provenance=false --sbom=false --load --tag mcp-server:smoke .
+          smoke_test mcp-server:smoke
+      - name: Push the image by digest, or reuse the published one
+        id: image
+        env:
+          ORIGIN: ${{ steps.existing.outputs.origin }}
+          PUBLISHED_DIGEST: ${{ steps.existing.outputs.digest }}
+        run: |
+          set -euo pipefail
+          case "$ORIGIN" in
+            reused)
+              # The next steps check this image like a new one, and then run the published bytes.
+              digest="$PUBLISHED_DIGEST"
+              builder="none, this run built nothing"
+              ;;
+            built)
+              # The local image passed its test. This pushes both platforms by digest, without a tag.
+              metadata="$RUNNER_TEMP/image-metadata.json"
+              docker buildx build --builder release --platform linux/amd64,linux/arm64 --provenance=false --sbom=false \
+                --output "type=image,name=$IMAGE,push=true,push-by-digest=true,name-canonical=true,oci-mediatypes=true,rewrite-timestamp=true" \
+                --metadata-file "$metadata" .
+              digest="$(jq -er '."containerimage.digest" | strings' "$metadata")" || { echo "::error::The build returned no image digest."; exit 1; }
+              builder="$BUILDKIT_IMAGE, $(docker buildx version)"
+              ;;
+            *)
+              echo "::error::Unexpected image origin: $ORIGIN."
+              exit 1
+              ;;
+          esac
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::$digest is not an image digest."; exit 1; }
+          {
+            echo "digest=$digest"
+            echo "origin=$ORIGIN"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### Release image $IMAGE@$digest"
+            echo
+            echo "- Origin: $ORIGIN in run $GITHUB_RUN_ID, attempt $GITHUB_RUN_ATTEMPT"
+            echo "- Commit of this run: $GITHUB_SHA"
+            echo "- Commit of v$VERSION: $RELEASE_COMMIT"
+            echo "- SOURCE_DATE_EPOCH: $SOURCE_DATE_EPOCH"
+            echo "- Builder: $builder"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Check both platforms of the image
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          set -euo pipefail
+          # This read uses the login, so it also works while the package is private.
+          docker buildx imagetools inspect --raw "$IMAGE@$DIGEST" | jq -e '
+            [.manifests[] | .platform.os + "/" + .platform.architecture] | sort == ["linux/amd64", "linux/arm64"]
+          ' > /dev/null || { echo "::error::$IMAGE@$DIGEST is not exactly linux/amd64 and linux/arm64."; exit 1; }
+          api="$(jq -er '.packages[0].environmentVariables[] | select(.name == "KAIZEN_API_BASE_URL") | .default' server.json)"
+          configs="$(docker buildx imagetools inspect "$IMAGE@$DIGEST" --format '{{json .Image}}')"
+          for platform in linux/amd64 linux/arm64; do
+            jq -e --arg platform "$platform" '.[$platform] | .os + "/" + .architecture == $platform' <<< "$configs" > /dev/null \
+              || { echo "::error::$IMAGE@$DIGEST has no $platform image."; exit 1; }
+            jq --arg platform "$platform" '.[$platform].config' <<< "$configs" \
+              | jq -e --arg name "$SERVER_NAME" --arg api "$api" "$IMAGE_CONFIG_MATCHES" > /dev/null \
+              || { echo "::error::The $platform image has the wrong user, entrypoint, API default or server name label."; exit 1; }
+          done
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: steps.image.outputs.origin == 'built'
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.image.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+      - name: Verify the build provenance of the image
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # gh reads the image with the GHCR login and the attestations of this repository with the
+          # workflow token. The signer must be this workflow file in this repository.
+          result="$(gh attestation verify "oci://$IMAGE@$DIGEST" --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "${GITHUB_WORKFLOW_REF%@*}" --format json)" \
+            || { echo "::error::$IMAGE@$DIGEST has no build provenance from this workflow. Do not move a tag to it."; exit 1; }
+          # A published image may come from an earlier run. Its source commit must hold the files of this release.
+          sources="$(jq -er '[.[].verificationResult.signature.certificate.sourceRepositoryDigest | strings] | unique | join("\n")' <<< "$result")" \
+            || { echo "::error::The provenance of $IMAGE@$DIGEST names no source commit."; exit 1; }
+          matched=""
+          while read -r source; do
+            [[ "$source" =~ ^[0-9a-f]{40}$ ]] || continue
+            git cat-file -e "$source^{commit}" 2> /dev/null || continue
+            if git diff --quiet "$source" "$RELEASE_COMMIT" -- . ':(exclude).github'; then
+              matched="$source"
+            fi
+          done <<< "$sources"
+          [[ -n "$matched" ]] || { echo "::error::The provenance of $IMAGE@$DIGEST names no commit with the files of v$VERSION."; exit 1; }
+          echo "Provenance: $IMAGE@$DIGEST was built by this workflow from $matched."
+      - name: Test the published image before its reuse
+        if: steps.image.outputs.origin == 'reused'
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          set -euo pipefail
+          # Checks the config of a local image, then runs its server without a network and requires a
+          # real answer to initialize as this version.
+          smoke_test() {
+            local tested="$1" api request reply
+            api="$(jq -er '.packages[0].environmentVariables[] | select(.name == "KAIZEN_API_BASE_URL") | .default' server.json)"
+            docker image inspect "$tested" --format '{{json .Config}}' \
+              | jq -e --arg name "$SERVER_NAME" --arg api "$api" "$IMAGE_CONFIG_MATCHES" > /dev/null \
+              || { echo "::error::$tested has the wrong user, entrypoint, API default or server name label."; exit 1; }
+            request='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"release-smoke","version":"0"}}}'
+            reply="$(printf '%s\n' "$request" | docker run --rm -i --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges "$tested" 2> /dev/null)" \
+              || { echo "::error::The server in $tested did not run."; exit 1; }
+            jq -e --arg version "$VERSION" '.id == 1 and .result.serverInfo.version == $version' <<< "$reply" > /dev/null \
+              || { echo "::error::The server in $tested did not answer initialize as version $VERSION."; exit 1; }
+          }
+          # The steps above verified the platforms and the provenance of this digest. The test runs
+          # exactly these bytes and not a fresh build.
+          docker pull --platform linux/amd64 "$IMAGE@$DIGEST" || { echo "::error::Could not pull $IMAGE@$DIGEST. Re-run the job."; exit 1; }
+          smoke_test "$IMAGE@$DIGEST"
+      - name: Assign the version tag
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          registry="${IMAGE%%/*}"
+          repo="${IMAGE#*/}"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          # request NAME URL [curl options] stores the body as $tmp/NAME and prints the HTTP status.
+          # A failed transfer is the exit status of curl, so call it as: code="$(request ...)" || ...
+          request() {
+            local name="$1" url="$2"
+            shift 2
+            curl -sS --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 60 --retry 3 --retry-max-time 60 \
+              -o "$tmp/$name" -w '%{http_code}' "$@" "$url"
+          }
+          # Prints what GHCR serves to the workflow token for a tag: its digest, absent or denied.
+          tag_digest() {
+            local code token
+            printf 'user = "%s:%s"\n' "$GITHUB_ACTOR" "$GITHUB_TOKEN" > "$tmp/login"
+            code="$(request token.json "https://$registry/token?service=$registry&scope=repository:$repo:pull" --config "$tmp/login")" || return 1
+            case "$code" in
+              200) ;;
+              401 | 403) echo denied; return 0 ;;
+              *) echo "::error::GHCR answered HTTP $code to the token request of this run." >&2; return 1 ;;
+            esac
+            token="$(jq -er '.token | strings | select(length > 0)' "$tmp/token.json")" || { echo "::error::GHCR gave no token to this run." >&2; return 1; }
+            printf 'Authorization: Bearer %s\n' "$token" > "$tmp/auth"
+            code="$(request tag.json "https://$registry/v2/$repo/manifests/$1" -H @"$tmp/auth" \
+              -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json')" || return 1
+            case "$code" in
+              200) echo "sha256:$(sha256sum < "$tmp/tag.json" | cut -d ' ' -f 1)" ;;
+              404) echo absent ;;
+              401 | 403) echo denied ;;
+              *) echo "::error::GHCR answered HTTP $code for $IMAGE:$1." >&2; return 1 ;;
+            esac
+          }
+          # Read the tag again just before the write. A version tag is written once and never moved.
+          published="$(tag_digest "$VERSION")" || { echo "::error::Could not read $IMAGE:$VERSION. Re-run the job."; exit 1; }
+          case "$published" in
+            "$DIGEST") echo "$IMAGE:$VERSION is $DIGEST already." ;;
+            absent) docker buildx imagetools create --tag "$IMAGE:$VERSION" "$IMAGE@$DIGEST" ;;
+            sha256:*)
+              echo "::error::$IMAGE:$VERSION exists as $published, not as $DIGEST. A published tag is not overwritten. Publish a new version."
+              exit 1
+              ;;
+            *)
+              echo "::error::GHCR does not let this run read $IMAGE:$VERSION ($published)."
+              exit 1
+              ;;
+          esac
+          # imagetools create copies the index as it is. The tag must serve the same bytes.
+          published="$(tag_digest "$VERSION")" || { echo "::error::Could not read $IMAGE:$VERSION back. Re-run the job."; exit 1; }
+          [[ "$published" == "$DIGEST" ]] || { echo "::error::$IMAGE:$VERSION is $published after the write, expected $DIGEST."; exit 1; }
+      - name: Require an anonymous pull of both platforms
+        id: anonymous
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          set -euo pipefail
+          # The MCP Registry and every user read the image without credentials. This step has no
+          # token: curl sends none, and docker gets an empty configuration.
+          registry="${IMAGE%%/*}"
+          repo="${IMAGE#*/}"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          # request NAME URL [curl options] stores the body as $tmp/NAME and prints the HTTP status.
+          # A failed transfer is the exit status of curl, so call it as: code="$(request ...)" || ...
+          request() {
+            local name="$1" url="$2"
+            shift 2
+            curl -sS --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 60 --retry 3 --retry-max-time 60 \
+              -o "$tmp/$name" -w '%{http_code}' "$@" "$url"
+          }
+          # fetch NAME URL WHAT [curl options] is an anonymous read that must answer 200.
+          # Each kind of failure gets its own message, and only a refusal is a visibility problem.
+          fetch() {
+            local name="$1" url="$2" what="$3" code
+            shift 3
+            code="$(request "$name" "$url" "$@")" || { echo "::error::The transfer failed for $what. Re-run the job."; exit 1; }
+            case "$code" in
+              200) ;;
+              401 | 403)
+                echo "reason=not-public" >> "$GITHUB_OUTPUT"
+                echo "::error title=GHCR image is not public::GHCR refused $what for a client without credentials (HTTP $code). The next step explains what to do."
+                exit 1
+                ;;
+              404)
+                echo "::error::GHCR has no $what for a client without credentials (HTTP 404). An earlier read was allowed, so this is a missing object and not a visibility problem."
+                exit 1
+                ;;
+              429 | 5??)
+                echo "::error::GHCR answered HTTP $code for $what after the retries. Re-run the job."
+                exit 1
+                ;;
+              *)
+                echo "::error::GHCR answered HTTP $code for $what."
+                exit 1
+                ;;
+            esac
+          }
+          # served NAME DIGEST: the stored body must be the object that the digest names.
+          served() {
+            [[ "$2" =~ ^sha256:[0-9a-f]{64}$ && "sha256:$(sha256sum < "$tmp/$1" | cut -d ' ' -f 1)" == "$2" ]] \
+              || { echo "::error::GHCR served other bytes than $2 to a client without credentials."; exit 1; }
+          }
+          fetch token.json "https://$registry/token?service=$registry&scope=repository:$repo:pull" "the pull token of $IMAGE"
+          token="$(jq -er '.token | strings | select(length > 0)' "$tmp/token.json")" || { echo "::error::GHCR answered 200 without a pull token."; exit 1; }
+          printf 'Authorization: Bearer %s\n' "$token" > "$tmp/auth"
+          accept='Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json'
+          fetch index.json "https://$registry/v2/$repo/manifests/$VERSION" "$IMAGE:$VERSION" -H @"$tmp/auth" -H "$accept"
+          served index.json "$DIGEST"
+          jq -e '[.manifests[] | .platform.os + "/" + .platform.architecture] | sort == ["linux/amd64", "linux/arm64"]' "$tmp/index.json" > /dev/null \
+            || { echo "::error::$IMAGE:$VERSION is not exactly linux/amd64 and linux/arm64."; exit 1; }
+          api="$(jq -er '.packages[0].environmentVariables[] | select(.name == "KAIZEN_API_BASE_URL") | .default' server.json)"
+          for arch in amd64 arm64; do
+            manifest="$(jq -er --arg arch "$arch" '.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest' "$tmp/index.json")"
+            fetch "$arch.json" "https://$registry/v2/$repo/manifests/$manifest" "the linux/$arch manifest" -H @"$tmp/auth" -H "$accept"
+            served "$arch.json" "$manifest"
+            # The MCP Registry reads the server name from the image config. Blobs are served through a redirect.
+            config="$(jq -er '.config.digest' "$tmp/$arch.json")"
+            fetch "$arch.config" "https://$registry/v2/$repo/blobs/$config" "the linux/$arch config" -L -H @"$tmp/auth"
+            served "$arch.config" "$config"
+            jq -e --arg arch "$arch" '.os == "linux" and .architecture == $arch' "$tmp/$arch.config" > /dev/null \
+              || { echo "::error::The config of linux/$arch names another platform."; exit 1; }
+            jq '.config' "$tmp/$arch.config" | jq -e --arg name "$SERVER_NAME" --arg api "$api" "$IMAGE_CONFIG_MATCHES" > /dev/null \
+              || { echo "::error::The public linux/$arch image has the wrong user, entrypoint, API default or server name label."; exit 1; }
+            layers="$(jq -er '[.layers[].digest] | join("\n")' "$tmp/$arch.json")"
+            count=0
+            while read -r layer; do
+              count=$((count + 1))
+              fetch "$arch.layer" "https://$registry/v2/$repo/blobs/$layer" "layer $count of linux/$arch" -L -H @"$tmp/auth"
+              served "$arch.layer" "$layer"
+            done <<< "$layers"
+            echo "linux/$arch: manifest, config and $count layers match their digests for a client without credentials."
+          done
+          # A real client with an empty configuration. The image of the smoke test goes first, so
+          # that its layers are not taken from the local store. It is a local build or the reused image.
+          for tested in mcp-server:smoke "$IMAGE@$DIGEST"; do
+            if docker image inspect "$tested" > /dev/null 2>&1; then
+              docker image rm "$tested" > /dev/null
+            fi
+          done
+          anonymous="$(mktemp -d)"
+          for platform in linux/amd64 linux/arm64; do
+            DOCKER_CONFIG="$anonymous" docker pull --quiet --platform "$platform" "$IMAGE@$DIGEST" > /dev/null \
+              || { echo "::error::docker pull without credentials failed for $platform of $IMAGE@$DIGEST."; exit 1; }
+          done
+          rm -rf "$anonymous"
+          echo "A client without credentials reads and pulls $IMAGE:$VERSION as $DIGEST on both platforms."
+      - name: Explain how to make the package public
+        if: failure() && steps.anonymous.outputs.reason == 'not-public'
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          package="${IMAGE##*/}"
+          # Best effort: what GitHub reports for the package. The steps above already read
+          # this digest with the workflow token and checked its configs and provenance.
+          if facts="$(gh api "orgs/$GITHUB_REPOSITORY_OWNER/packages/container/$package" 2> /dev/null)" \
+            && visibility="$(jq -er '.visibility | strings' <<< "$facts")"; then
+            linked="$(jq -r '.repository.full_name // "none"' <<< "$facts")"
+          else
+            visibility=unknown
+            linked=unknown
+          fi
+          {
+            echo "### The image is not public"
+            echo
+            echo "$IMAGE@$DIGEST is pushed, attested and tagged $VERSION, but a client without credentials cannot read it."
+            echo "The MCP Registry refuses such an image, so nothing was published there and latest was not moved."
+            echo
+            echo "- Package: $package of $GITHUB_REPOSITORY_OWNER"
+            echo "- Visibility reported by GitHub: $visibility"
+            echo "- Linked repository reported by GitHub: $linked (expected $GITHUB_REPOSITORY)"
+            echo
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          if [[ "$visibility" == public ]]; then
+            echo "GitHub reports the package as public already. Do not change a setting. Re-run the failed job." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [[ "$linked" != "$GITHUB_REPOSITORY" && "$linked" != unknown ]]; then
+            echo "The package is not linked to $GITHUB_REPOSITORY. Do not make it public. Find out who owns it first." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          {
+            echo "1. Open https://github.com/orgs/$GITHUB_REPOSITORY_OWNER/packages/container/$package/settings"
+            echo "2. Confirm on that page that the package belongs to $GITHUB_REPOSITORY, that it is private,"
+            echo "   and that its versions hold the digest above. Stop if one of them differs."
+            echo "3. Under Danger Zone choose Change visibility, then Public. This cannot be undone."
+            echo "   If Public is not offered, an organization owner must allow public container packages at"
+            echo "   https://github.com/organizations/$GITHUB_REPOSITORY_OWNER/settings/packages"
+            echo "4. Re-run the failed job of this run, or run this workflow from main with the tag v$VERSION."
+            echo "   The published image is reused. Nothing is built or pushed again."
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Publish to the MCP Registry
+        run: |
+          set -euo pipefail
+          # include_deleted makes a withdrawn version visible, so it is never taken for a free one.
+          url="$REGISTRY_URL/v0/servers/${SERVER_NAME//\//%2F}/versions/$VERSION?include_deleted=true"
+          record="$RUNNER_TEMP/registry-record.json"
+          # Prints one state: absent, verified, mismatch_or_inactive, or unreadable with the reason.
+          # The arguments are the time limits of the read for curl.
+          registry_state() {
+            local code
+            code="$(curl -sS --proto '=https' "$@" -o "$record" -w '%{http_code}' "$url")" || { echo "unreadable (the transfer failed)"; return 0; }
+            case "$code" in
+              404) echo absent ;;
+              200)
+                # A body that is not exactly one JSON object says nothing about the record.
+                if ! jq -es 'length == 1 and (.[0] | type == "object")' "$record" > /dev/null; then
+                  echo "unreadable (HTTP 200 without a single JSON object)"
+                elif jq -es --slurpfile expected server.json "$REGISTRY_RECORD_MATCHES" "$record" > /dev/null; then
+                  echo verified
+                else
+                  echo mismatch_or_inactive
+                fi
+                ;;
+              *) echo "unreadable (HTTP $code)" ;;
+            esac
+          }
+          publisher="$RUNNER_TEMP/mcp-publisher/mcp-publisher"
+          # Read the state once more, immediately before the publish.
+          state="$(registry_state --max-time 30 --retry 3 --retry-max-time 60)"
+          case "$state" in
+            verified)
+              echo "::notice::The MCP Registry lists $SERVER_NAME $VERSION as an active record equal to server.json. Nothing is published again."
+              ;;
+            absent)
+              "$publisher" login github-oidc
+              "$publisher" publish --skip-existing server.json
+              # The record must be readable by everyone. This loop is the only retry, so curl makes
+              # one attempt of at most 15 seconds per read. The whole wait ends within 120 seconds.
+              deadline=$((SECONDS + 120))
+              while true; do
+                state="$(registry_state --max-time 15 --retry 0)"
+                if [[ "$state" == verified ]]; then
+                  break
+                fi
+                echo "The record is not confirmed yet: $state."
+                # Another read takes 5 seconds of waiting and up to 15 seconds of transfer.
+                if ((SECONDS + 20 > deadline)); then
+                  break
+                fi
+                sleep 5
+              done
+              if [[ "$state" != verified ]]; then
+                echo "::error::The MCP Registry did not serve an active record equal to server.json for $SERVER_NAME $VERSION within 120 seconds after the publish. Last state: $state. Re-run the job. It reads the record again before it publishes."
+                exit 1
+              fi
+              echo "::notice::Published $SERVER_NAME $VERSION with $IMAGE:$VERSION."
+              ;;
+            mismatch_or_inactive)
+              echo "::error::The MCP Registry holds $SERVER_NAME $VERSION as a record that is not active or differs from server.json. A registry version cannot be replaced. Publish a new version."
+              exit 1
+              ;;
+            *)
+              echo "::error::The MCP Registry state of $SERVER_NAME $VERSION is $state. Nothing is assumed. Re-run the job."
+              exit 1
+              ;;
+          esac
+      - name: Move latest to this release
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          set -euo pipefail
+          # Last write of the release. latest follows the newest release tag only, so read the tags again.
+          # A change between this check and the write below is not excluded. It needs a second
+          # writer outside this workflow, because the runs of this workflow never overlap.
+          semver='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          git fetch --no-tags --prune --force origin '+refs/tags/*:refs/tags/*'
+          tag_commit="$(git rev-parse --verify --quiet "refs/tags/v$VERSION^{commit}")" || tag_commit=missing
+          if [[ "$tag_commit" != "$RELEASE_COMMIT" ]]; then
+            echo "::error::Tag v$VERSION changed during this run ($tag_commit). latest is not moved. Check who moved the tag."
+            exit 1
+          fi
+          newest="$(git tag --list 'v*' | grep -E "$semver" | sort -V | tail -n 1)"
+          if [[ "$newest" != "v$VERSION" ]]; then
+            echo "::warning::latest is not moved. $newest is newer than v$VERSION, and its own run moves latest. $IMAGE:$VERSION and the registry record are complete."
+            exit 0
+          fi
+          docker buildx imagetools create --tag "$IMAGE:latest" "$IMAGE@$DIGEST"
+          # Read latest back the way a user does, without credentials.
+          registry="${IMAGE%%/*}"
+          repo="${IMAGE#*/}"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          # request NAME URL [curl options] stores the body as $tmp/NAME and prints the HTTP status.
+          # A failed transfer is the exit status of curl, so call it as: code="$(request ...)" || ...
+          request() {
+            local name="$1" url="$2"
+            shift 2
+            curl -sS --proto '=https' --proto-redir '=https' --max-redirs 5 --max-time 60 --retry 3 --retry-max-time 60 \
+              -o "$tmp/$name" -w '%{http_code}' "$@" "$url"
+          }
+          code="$(request token.json "https://$registry/token?service=$registry&scope=repository:$repo:pull")" || { echo "::error::The transfer of the pull token failed. Re-run the job."; exit 1; }
+          [[ "$code" == 200 ]] || { echo "::error::GHCR answered HTTP $code to the anonymous token request. Re-run the job."; exit 1; }
+          token="$(jq -er '.token | strings | select(length > 0)' "$tmp/token.json")" || { echo "::error::GHCR answered 200 without a pull token."; exit 1; }
+          printf 'Authorization: Bearer %s\n' "$token" > "$tmp/auth"
+          code="$(request latest.json "https://$registry/v2/$repo/manifests/latest" -H @"$tmp/auth" \
+            -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json')" || { echo "::error::The transfer of $IMAGE:latest failed. Re-run the job."; exit 1; }
+          [[ "$code" == 200 ]] || { echo "::error::GHCR answered HTTP $code for $IMAGE:latest. Re-run the job."; exit 1; }
+          served="sha256:$(sha256sum < "$tmp/latest.json" | cut -d ' ' -f 1)"
+          [[ "$served" == "$DIGEST" ]] || { echo "::error::$IMAGE:latest is $served for a client without credentials, expected $DIGEST."; exit 1; }
+          echo "::notice::$IMAGE:latest and $IMAGE:$VERSION are $DIGEST."
+      - name: Remove credentials
+        if: always()
+        run: |
+          # A failed logout is reported and never fails the job. The tokens of this run end with the job.
+          docker logout "${IMAGE%%/*}" || echo "::warning::docker logout failed for ${IMAGE%%/*}."
+          publisher="$RUNNER_TEMP/mcp-publisher/mcp-publisher"
+          if [[ -x "$publisher" ]]; then
+            "$publisher" logout || echo "::warning::mcp-publisher logout failed."
+          fi
