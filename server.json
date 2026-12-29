@@ -3,7 +3,7 @@
   "name": "io.github.kaizen-ai-systems/mcp-server",
   "title": "Kaizen MCP Server",
   "description": "Ask PostgreSQL and MySQL questions in plain English, track AI costs and generate test data.",
-  "version": "0.27.1",
+  "version": "0.27.2",
   "websiteUrl": "https://www.kaizenaisystems.com",
   "repository": {
     "url": "https://github.com/kaizen-ai-systems/mcp-server",
@@ -12,7 +12,7 @@
   "packages": [
     {
       "registryType": "oci",
-      "identifier": "ghcr.io/kaizen-ai-systems/mcp-server:0.27.1",
+      "identifier": "ghcr.io/kaizen-ai-systems/mcp-server:0.27.2",
       "transport": {
         "type": "stdio"
       },

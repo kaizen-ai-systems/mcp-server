@@ -70,7 +70,7 @@ const askArgs, verifyArgs = `{"dialect":"postgres","prompt":"How many orders?"}`
 
 func TestTenantReceiptStaysInTheProcess(t *testing.T) {
 	receipt := testReceipt(receiptSQL, time.Now().Add(24*time.Hour))
-	s, sent := tenantAPI(t, "kzt_v1.test.test", func(path, _ string) (int, string) {
+	s, sent := tenantAPI(t, tenantKey, func(path, _ string) (int, string) {
 		reply := receiptReply(receipt)
 		if path == "/v1/akuma/queries/verify" {
 			reply = strings.Replace(reply, "sql_parser_pg", "sql_parser_mysql", 1)
@@ -124,7 +124,7 @@ func TestTenantReceiptMismatch(t *testing.T) {
 	} {
 		encodedReceipt, _ := json.Marshal(receipt)
 		body := strings.Replace(receiptReply("RECEIPT"), `"RECEIPT"`, string(encodedReceipt), 1)
-		s, _ := tenantAPI(t, "kzt_v1.test.test", func(string, string) (int, string) { return 200, body })
+		s, _ := tenantAPI(t, tenantKey, func(string, string) (int, string) { return 200, body })
 		content, encoded, failed := callTool(t, s, interactiveTool, askArgs)
 		if !failed || content != nil || len(s.contexts.held) != 0 || bytes.Contains(encoded, []byte("kzr_v1.")) || bytes.Contains(encoded, []byte("SELECT")) {
 			t.Errorf("%s: %s", name, encoded)
@@ -135,7 +135,7 @@ func TestTenantReceiptMismatch(t *testing.T) {
 // An API that issues no receipts still answers, and is asked only once.
 func TestTenantReceiptsUnavailable(t *testing.T) {
 	for _, refusal := range []string{"receipts are not enabled", `invalid JSON`} {
-		s, sent := tenantAPI(t, "kzt_v1.test.test", func(_, body string) (int, string) {
+		s, sent := tenantAPI(t, tenantKey, func(_, body string) (int, string) {
 			if strings.Contains(body, "receipts") {
 				return 400, `{"error":"` + refusal + `"}`
 			}
@@ -151,7 +151,7 @@ func TestTenantReceiptsUnavailable(t *testing.T) {
 		}
 	}
 	// A question that fails without receipts too says nothing about them.
-	s, sent := tenantAPI(t, "kzt_v1.test.test", func(string, string) (int, string) { return 400, `{"error":"invalid JSON"}` })
+	s, sent := tenantAPI(t, tenantKey, func(string, string) (int, string) { return 400, `{"error":"invalid JSON"}` })
 	for range []int{0, 1} {
 		if _, encoded, failed := callTool(t, s, interactiveTool, askArgs); !failed || len(s.refusedMembers) != 0 {
 			t.Errorf("invalid JSON: %s", encoded)
@@ -162,7 +162,7 @@ func TestTenantReceiptsUnavailable(t *testing.T) {
 	}
 	// Any other refusal is final and shows nothing.
 	for _, status := range []int{400, 403, 500} {
-		s, sent := tenantAPI(t, "kzt_v1.test.test", func(string, string) (int, string) { return status, `{"error":"private"}` })
+		s, sent := tenantAPI(t, tenantKey, func(string, string) (int, string) { return status, `{"error":"private"}` })
 		for _, tool := range []string{interactiveTool, tenantSQLVerifyTool} {
 			args := askArgs
 			if tool == tenantSQLVerifyTool {
@@ -180,7 +180,7 @@ func TestTenantReceiptsUnavailable(t *testing.T) {
 
 func TestVerifyTenantSQLTool(t *testing.T) {
 	reply := `{"status":"abstained","code":"tenant_scope_unproven","detail":"private"}`
-	s, sent := tenantAPI(t, "kzt_v1.test.test", func(string, string) (int, string) { return 200, reply })
+	s, sent := tenantAPI(t, tenantKey, func(string, string) (int, string) { return 200, reply })
 	content, encoded, failed := callTool(t, s, tenantSQLVerifyTool, `{"dialect":"postgres","sql":"SELECT 1"}`)
 	if failed || len(content) != 2 || content["code"] != "tenant_scope_unproven" || bytes.Contains(encoded, []byte("private")) {
 		t.Errorf("abstained: %s", encoded)

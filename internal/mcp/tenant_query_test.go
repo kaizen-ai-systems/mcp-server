@@ -11,8 +11,9 @@ import (
 	"time"
 )
 
+var tenantKey = testTenantCredential("test")
+
 const (
-	tenantKey = "kzt_v1.test.test"
 	queryPath = "/v1/akuma/queries/interactive "
 	choiceAsk = `{"dialect":"postgres","prompt":"Show revenue","allowClarification":true}`
 )

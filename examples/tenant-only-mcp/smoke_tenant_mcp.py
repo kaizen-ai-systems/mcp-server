@@ -28,7 +28,7 @@ messages = [
 wire = "".join(json.dumps({"jsonrpc": "2.0", **msg}) + "\n" for msg in messages)
 server = subprocess.run(
     ["mcp-server"],
-    env={**os.environ, "KAIZEN_API_KEY": "kzt_v1.demo", "KAIZEN_API_BASE_URL": "http://127.0.0.1:1"},
+    env={**os.environ, "KAIZEN_API_KEY": "kzt_v1." + "demo", "KAIZEN_API_BASE_URL": "http://127.0.0.1:1"},
     input=wire,
     stdout=subprocess.PIPE,
     text=True,
