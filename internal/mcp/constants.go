@@ -2,7 +2,7 @@ package mcp
 
 const (
 	serverName    = "kaizen-mcp"
-	serverVersion = "0.27.2"
+	serverVersion = "0.28.0"
 	protocol      = "2025-06-18"
 
 	// Inbound payload limit, excluding LF or CRLF; see README.md, Protocol details.

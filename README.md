@@ -284,7 +284,7 @@ built for `linux/amd64` and `linux/arm64`. The image of a release can appear a s
 It runs as a non-root user and sets `KAIZEN_API_BASE_URL` to `https://api.kaizenaisystems.com`.
 
 ```bash
-docker run -i --rm -e KAIZEN_API_KEY ghcr.io/kaizen-ai-systems/mcp-server:0.27.2
+docker run -i --rm -e KAIZEN_API_KEY ghcr.io/kaizen-ai-systems/mcp-server:0.28.0
 ```
 
 `-i` keeps stdin open for the stdio transport. `-e KAIZEN_API_KEY` passes the value from
@@ -297,7 +297,7 @@ Claude Desktop or Cursor config:
   "mcpServers": {
     "kaizen": {
       "command": "docker",
-      "args": ["run", "-i", "--rm", "-e", "KAIZEN_API_KEY", "ghcr.io/kaizen-ai-systems/mcp-server:0.27.2"],
+      "args": ["run", "-i", "--rm", "-e", "KAIZEN_API_KEY", "ghcr.io/kaizen-ai-systems/mcp-server:0.28.0"],
       "env": {
         "KAIZEN_API_KEY": "your-platform-key"
       }
@@ -309,7 +309,7 @@ Claude Desktop or Cursor config:
 A published image has a build provenance attestation. Verify it with the GitHub CLI:
 
 ```bash
-gh attestation verify oci://ghcr.io/kaizen-ai-systems/mcp-server:0.27.2 --repo kaizen-ai-systems/mcp-server
+gh attestation verify oci://ghcr.io/kaizen-ai-systems/mcp-server:0.28.0 --repo kaizen-ai-systems/mcp-server
 ```
 
 `server.json` describes this image for the MCP Registry under the name `io.github.kaizen-ai-systems/mcp-server`.
