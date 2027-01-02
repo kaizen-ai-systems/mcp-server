@@ -3,7 +3,8 @@ package mcp
 // Build identity is available through HTTP GET /health only.
 // Orders Sample creation and source flags (isSample, sampleAvailable) are HTTP-only.
 // Source curation, saved SQL (including verification and execution) and scheduled alerts are owner-only HTTP/SDK operations.
-// Tenant policies, reporting contracts, token minting and unanswered questions are HTTP-only.
+// Tenant policies, reporting contracts, token minting, unanswered questions, suggestions and the schema inventory are HTTP-only.
+// The anonymous schema scan is HTTP and CLI only: no tool uploads schema metadata without a key.
 // Export above 1,000 rows (exportMaxRows, execution.rowProbe, rebound) and tenant time zones (execution.sessionTimezone)
 // are HTTP and SDK only: no tool runs SQL near the customer's database, so no tool sends these members, and server.go
 // refuses a +row_probe or +session_tz reply.
@@ -525,7 +526,7 @@ func tenantQueryDefinition(tool toolDefinition) toolDefinition {
 func tenantSQLVerifyDefinition() toolDefinition {
 	return toolDefinition{
 		Name:        tenantSQLVerifyTool,
-		Description: "Check that a SQL statement reads only your organization's data. Supply the exact SELECT statement and the dialect of your data source: postgres, or mysql for MySQL and MariaDB. The statement is not run and no rows are returned. A completed result means the statement is proven and scopeSummary says what it reads. If the server abstains, the statement is not proven, so do not use it.",
+		Description: "Check that a SQL statement reads only your organization's data. Supply the exact SELECT statement and the dialect of your data source: postgres, or mysql for MySQL and MariaDB. The statement is not run and no rows are returned. A completed result means the statement is proven and scopeSummary says what it reads. If the server abstains, the statement is not proven, so do not use it. An error also means that the statement is not proven. One cause is the account's daily verification allowance (verify_daily_limit), which resets at 00:00 UTC.",
 		InputSchema: map[string]interface{}{
 			"type": "object",
 			"properties": map[string]interface{}{

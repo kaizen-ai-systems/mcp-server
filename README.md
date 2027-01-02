@@ -153,9 +153,11 @@ Members of a reply that this version does not know are left out. A reply that
 contradicts itself, has a member of another type, or shows a signed receipt or
 token returns an error in place of the answer.
 
-The hosted API at `api.kaizenaisystems.com` does not support signed receipts,
-follow-ups, tenant clarifications or SQL verification yet. It still answers tenant
-questions, without a signed receipt or a `contextId`. Clarifications with an owner key are
+The hosted API at `api.kaizenaisystems.com` still verifies tenant scope on every
+`akuma.query_interactive` answer to a tenant token, but does not yet enable signed
+receipts, follow-ups, tenant clarifications or `akuma.verify_tenant_sql` (standalone
+verification of submitted SQL at `POST /v1/akuma/queries/verify`). It answers tenant
+questions without a signed receipt or a `contextId`. Clarifications with an owner key are
 not affected. Check the [release notes](https://www.kaizenaisystems.com/releases) for
 availability.
 
@@ -208,7 +210,9 @@ keeps the 64 most recently used clarifications until their `expiresAt`.
 `akuma.verify_tenant_sql` proves a SQL statement for the token's tenant without
 running it. It takes the exact `sql` and its `dialect`. The token must have been
 minted with `"allowSqlVerify":true` and the API must have SQL verification
-enabled. Otherwise the tool returns an error.
+enabled. Otherwise the tool returns an error. An account without an Enterprise
+plan also has a verification allowance per UTC day, and the tool returns an error
+once it is used up.
 
 ```json
 {"name":"akuma.verify_tenant_sql","arguments":{"dialect":"postgres","sql":"SELECT id FROM org_a.orders LIMIT 100"}}
@@ -249,8 +253,10 @@ and [Go](https://github.com/kaizen-ai-systems/sdk-go#run-kai-behind-your-vpc).
 
 Owners can review recurring refusals for any source they own through
 `GET /v1/akuma/sources/{id}/unanswered-questions?window=7d&scope=scoped`.
-Groups containing tenant events have `samplePrompt: null`. These owner
-operations are available only over HTTP.
+Groups containing tenant events have `samplePrompt: null`. Counts of refused
+tenant queries by table or column (`/suggestions`) and the names in the stored
+schema (`/schema-inventory`) are under the same path. These owner operations are
+available only over HTTP.
 
 ## Required environment variables
 
@@ -284,7 +290,7 @@ built for `linux/amd64` and `linux/arm64`. The image of a release can appear a s
 It runs as a non-root user and sets `KAIZEN_API_BASE_URL` to `https://api.kaizenaisystems.com`.
 
 ```bash
-docker run -i --rm -e KAIZEN_API_KEY ghcr.io/kaizen-ai-systems/mcp-server:0.28.0
+docker run -i --rm -e KAIZEN_API_KEY ghcr.io/kaizen-ai-systems/mcp-server:0.30.0
 ```
 
 `-i` keeps stdin open for the stdio transport. `-e KAIZEN_API_KEY` passes the value from
@@ -297,7 +303,7 @@ Claude Desktop or Cursor config:
   "mcpServers": {
     "kaizen": {
       "command": "docker",
-      "args": ["run", "-i", "--rm", "-e", "KAIZEN_API_KEY", "ghcr.io/kaizen-ai-systems/mcp-server:0.28.0"],
+      "args": ["run", "-i", "--rm", "-e", "KAIZEN_API_KEY", "ghcr.io/kaizen-ai-systems/mcp-server:0.30.0"],
       "env": {
         "KAIZEN_API_KEY": "your-platform-key"
       }
@@ -309,7 +315,7 @@ Claude Desktop or Cursor config:
 A published image has a build provenance attestation. Verify it with the GitHub CLI:
 
 ```bash
-gh attestation verify oci://ghcr.io/kaizen-ai-systems/mcp-server:0.28.0 --repo kaizen-ai-systems/mcp-server
+gh attestation verify oci://ghcr.io/kaizen-ai-systems/mcp-server:0.30.0 --repo kaizen-ai-systems/mcp-server
 ```
 
 `server.json` describes this image for the MCP Registry under the name `io.github.kaizen-ai-systems/mcp-server`.
